@@ -1541,13 +1541,13 @@ async function populateHamlibFields(savedTarget) {
   // Populate rig model list box
   setRigModel.innerHTML = '<option value="">Loading rigs...</option>';
   setRigSearch.value = '';
-  const rigs = await window.api.listRigs();
-  allRigOptions = rigs;
+  try { const rigs = await window.api.listRigs(); allRigOptions = rigs; } catch (e) { console.warn('Could not list rigs:', e.message); allRigOptions = []; }
   const selectedId = savedTarget ? savedTarget.rigId : null;
   renderRigOptions(allRigOptions, selectedId);
 
   // Populate serial port dropdown
-  const ports = await window.api.listPorts();
+  let ports = [];
+  try { ports = await window.api.listPorts(); } catch (e) { console.warn('Could not list serial ports:', e.message); }
   setRigPort.innerHTML = '';
   setRigPortManual.value = '';
   const detectedPaths = new Set();
@@ -1611,7 +1611,8 @@ function getEffectiveIcomPort() {
 }
 
 async function loadIcomPorts(savedTarget) {
-  const ports = await window.api.listPorts();
+  let ports = [];
+  try { ports = await window.api.listPorts(); } catch (e) { console.warn('Could not list serial ports:', e.message); }
   const portSelect = document.getElementById('set-icom-port');
   const portManual = document.getElementById('set-icom-port-manual');
   portSelect.innerHTML = '';
@@ -1644,7 +1645,8 @@ async function loadIcomPorts(savedTarget) {
 let serialcatPortsLoaded = false;
 
 async function loadSerialcatPorts(savedTarget) {
-  const ports = await window.api.listPorts();
+  let ports = [];
+  try { ports = await window.api.listPorts(); } catch (e) { console.warn('Could not list serial ports:', e.message); }
   setSerialcatPort.innerHTML = '';
   setSerialcatPortManual.value = '';
   const detectedPaths = new Set();
@@ -1913,37 +1915,41 @@ async function openRigEditor(mode, rigId) {
   serialcatPortsLoaded = false;
   icomPortsLoaded = false;
 
-  await populateRigModelDropdown();
+  try {
+    await populateRigModelDropdown();
 
-  if (mode === 'edit') {
-    rigEditorTitle.textContent = 'Edit Rig';
-    const rig = currentRigs.find(r => r.id === rigId);
-    if (rig) {
-      setRigName.value = rig.name || '';
-      if (rigModelSelect) rigModelSelect.value = rig.model || '';
-      await populateRadioSection(rig.catTarget);
-      await populateRigAudioDevices(rig.remoteAudioInput, rig.remoteAudioOutput);
-      // Restore per-rig CW key port
-      if (setCwKeyPort && rig.cwKeyPort) setCwKeyPort.value = rig.cwKeyPort;
-      if (setRadioNr) setRadioNr.value = String(rig.radioNr || 1);
-      const flexApiHostEl = document.getElementById('set-flex-api-host');
-      if (flexApiHostEl) flexApiHostEl.value = rig.flexApiHost || '';
-      // External ATU (LDG / MFJ) — RF-sensing auto-tuner config
-      const extAtuEl = document.getElementById('set-external-atu');
-      const extAtuWattsEl = document.getElementById('set-external-atu-watts');
-      const extAtuSecsEl = document.getElementById('set-external-atu-seconds');
-      if (extAtuEl) extAtuEl.value = rig.externalAtu || '';
-      if (extAtuWattsEl) extAtuWattsEl.value = rig.externalAtuWatts || 10;
-      if (extAtuSecsEl) extAtuSecsEl.value = rig.externalAtuSeconds || 4;
+    if (mode === 'edit') {
+      rigEditorTitle.textContent = 'Edit Rig';
+      const rig = currentRigs.find(r => r.id === rigId);
+      if (rig) {
+        setRigName.value = rig.name || '';
+        if (rigModelSelect) rigModelSelect.value = rig.model || '';
+        await populateRadioSection(rig.catTarget);
+        await populateRigAudioDevices(rig.remoteAudioInput, rig.remoteAudioOutput);
+        // Restore per-rig CW key port
+        if (setCwKeyPort && rig.cwKeyPort) setCwKeyPort.value = rig.cwKeyPort;
+        if (setRadioNr) setRadioNr.value = String(rig.radioNr || 1);
+        const flexApiHostEl = document.getElementById('set-flex-api-host');
+        if (flexApiHostEl) flexApiHostEl.value = rig.flexApiHost || '';
+        // External ATU (LDG / MFJ) — RF-sensing auto-tuner config
+        const extAtuEl = document.getElementById('set-external-atu');
+        const extAtuWattsEl = document.getElementById('set-external-atu-watts');
+        const extAtuSecsEl = document.getElementById('set-external-atu-seconds');
+        if (extAtuEl) extAtuEl.value = rig.externalAtu || '';
+        if (extAtuWattsEl) extAtuWattsEl.value = rig.externalAtuWatts || 10;
+        if (extAtuSecsEl) extAtuSecsEl.value = rig.externalAtuSeconds || 4;
+      }
+    } else {
+      rigEditorTitle.textContent = 'Add Rig';
+      setRigName.value = '';
+      if (rigModelSelect) rigModelSelect.value = '';
+      if (setRadioNr) setRadioNr.value = '1';
+      setRadioType('flex');
+      updateRadioSubPanels();
+      await populateRigAudioDevices('', '');
     }
-  } else {
-    rigEditorTitle.textContent = 'Add Rig';
-    setRigName.value = '';
-    if (rigModelSelect) rigModelSelect.value = '';
-    if (setRadioNr) setRadioNr.value = '1';
-    setRadioType('flex');
-    updateRadioSubPanels();
-    await populateRigAudioDevices('', '');
+  } catch (e) {
+    console.error('openRigEditor error:', e);
   }
 
   rigEditor.classList.remove('hidden');

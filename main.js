@@ -12758,7 +12758,7 @@ app.whenReady().then(() => {
 
   // Mobile-triggered restart. Phone sends { type: 'restart-audio' };
   // desktop runs the same helper and replies with restart-audio-result.
-  remoteServer.on('restart-audio', async () => {
+  if (remoteServer) remoteServer.on('restart-audio', async () => {
     const r = await restartEchoAudio('mobile');
     if (remoteServer && remoteServer.running) {
       remoteServer.sendToClient({
