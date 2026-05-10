@@ -995,7 +995,18 @@ async function connectCat() {
   // the flag drops to false and the phone stops generating sidetone.
   _setCwPaddleAvailability(true, 'rig-changed');
   killRigctld();
-  const target = settings.catTarget;
+  let target = settings.catTarget;
+  if (!target && settings.activeRigId) {
+    // catTarget was removed by the 1.5.x migration (which deletes it once rigs[]
+    // is populated). Fall back to the active rig's catTarget so CAT connects on
+    // startup without requiring a full Settings save first.
+    const activeRig = (settings.rigs || []).find(r => r.id === settings.activeRigId);
+    if (activeRig && activeRig.catTarget) {
+      target = activeRig.catTarget;
+      settings.catTarget = target; // restore so later callers don't repeat the lookup
+      saveSettings(settings);
+    }
+  }
   if (!target) return;
 
   // --- New rig abstraction layer ---

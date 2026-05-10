@@ -2045,6 +2045,15 @@ rigSaveBtn.addEventListener('click', async () => {
 
   renderRigList(currentRigs, currentActiveRigId);
   await window.api.saveSettings({ rigs: currentRigs });
+
+  // If the rig just saved is the currently active rig, reconnect CAT so the
+  // changes take effect immediately (without requiring a full Settings save).
+  // Also covers the post-migration case where settings.catTarget was deleted
+  // and has never been restored.
+  if (rigEditorMode === 'edit' && editingRigId === currentActiveRigId && catTarget) {
+    window.api.connectCat(catTarget);
+  }
+
   closeRigEditor();
 });
 
