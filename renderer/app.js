@@ -1695,12 +1695,13 @@ if (rigModelSelect) rigModelSelect.addEventListener('change', () => {
   const modelName = rigModelSelect.value;
   if (!modelName) return;
   let brand = null;
+  let protocol = null;
   for (const group of rigModelData) {
-    if (group.models.includes(modelName)) { brand = group.brand; break; }
+    if (group.models.includes(modelName)) { brand = group.brand; protocol = (group.protocols || {})[modelName] || null; break; }
   }
   if (!brand) return;
   if (brand === 'FlexRadio') setRadioType('flex');
-  else if (brand === 'Icom') setRadioType('icom');
+  else if (brand === 'Icom' || protocol === 'civ') setRadioType('icom');
   else setRadioType('serialcat');
   updateRadioSubPanels();
   if (!setRigName.value.trim()) setRigName.value = modelName;
@@ -2043,6 +2044,7 @@ rigSaveBtn.addEventListener('click', async () => {
   }
 
   renderRigList(currentRigs, currentActiveRigId);
+  await window.api.saveSettings({ rigs: currentRigs });
   closeRigEditor();
 });
 
@@ -11335,9 +11337,23 @@ window.api.onCatAlc((val) => {
   // Radios report ALC on 0..255 scale (Kenwood RM3 / Yaesu RM2). Anything
   // above ~40% ALC is into compression — color accordingly.
   const pct = Math.min(1, val / 255);
-  const color = pct <= 0 ? '#666' : pct < 0.4 ? '#4ecca3' : pct < 0.7 ? '#ffd740' : pct < 0.9 ? '#f0a500' : '#e94560';
+  const color = pct < 0.4 ? '#4ecca3' : pct < 0.7 ? '#ffd740' : pct < 0.9 ? '#f0a500' : '#e94560';
   drawMeterBar(alcBarCanvas, pct, pct <= 0 ? '#333' : color);
-  alcTextEl.textContent = pct <= 0 ? '—' : Math.round(pct * 100) + '%';
+  alcTextEl.textContent = Math.round(pct * 100) + '%';
+  alcTextEl.style.color = pct <= 0 ? '#666' : color;
+});
+
+window.api.onCatPwrMeter((frac) => {
+  if (meterBoxVisible) meterBox.classList.remove('hidden');
+  // Show TX power fraction (0-1) in the ALC row when native ALC is unavailable.
+  // Only overrides the ALC display if the backend returned a non-zero value — so
+  // rigs with real ALC keep their ALC reading, while the X6200/X6100 backend
+  // (which always returns ALC=0) shows power output instead.
+  if (frac <= 0) return;
+  const pct = Math.min(1, frac);
+  const color = pct < 0.5 ? '#4ecca3' : pct < 0.85 ? '#ffd740' : '#e94560';
+  drawMeterBar(alcBarCanvas, pct, color);
+  alcTextEl.textContent = Math.round(pct * 100) + '%';
   alcTextEl.style.color = color;
 });
 

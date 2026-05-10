@@ -881,6 +881,11 @@ function sendCatAlc(val) {
   if (remoteServer && remoteServer.running) remoteServer.sendToClient({ type: 'alc', value: val });
 }
 
+function sendCatPwrMeter(watts) {
+  if (win && !win.isDestroyed()) win.webContents.send('cat-pwrmeter', watts);
+  if (vfoPopoutWin && !vfoPopoutWin.isDestroyed()) vfoPopoutWin.webContents.send('cat-pwrmeter', watts);
+}
+
 // Broadcast full rig control state to renderer and ECHOCAT
 function broadcastRigState() {
   const rigType = detectRigType();
@@ -1012,6 +1017,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     cat.connect(target);
     return;
@@ -1053,6 +1059,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     sendCatLog(`Connecting to rigctld on 127.0.0.1:${rigctldPort}`);
     transport.connect({ host: '127.0.0.1', port: rigctldPort });
@@ -1075,6 +1082,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     const host = target.host || '127.0.0.1';
     const port = target.port || 4532;
@@ -1096,6 +1104,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     sendCatLog(`Connecting to Icom on ${target.path}`);
     // Default DTR/RTS to LOW on the main CAT port. USB-CDC serial defaults
@@ -1132,6 +1141,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     const host = target.host || '127.0.0.1';
     const port = target.port || 50001;
@@ -1191,6 +1201,7 @@ async function connectCat() {
     cat.on('nb', sendCatNb);
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
+    cat.on('pwrmeter', sendCatPwrMeter);
     cat.on('alc', sendCatAlc);
     sendCatLog(`Connecting to ${model.brand || 'radio'} on ${target.path}`);
     transport.connect({ path: target.path, baudRate: target.baudRate || 9600, dtrOff: target.dtrOff, connectDelay: model.connectDelay });
