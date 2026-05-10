@@ -16802,6 +16802,7 @@ if (jtcatRxGainSlider) {
 var jtcatTxGainSlider = document.getElementById('jtcat-tx-gain');
 var jtcatTxGainVal = document.getElementById('jtcat-tx-gain-val');
 var jtcatTxGainLevel = 1.0;
+var jtcatTxGainNode = null; // live GainNode during TX — updated by slider in real time
 // TX Pwr uses a square curve: gain = (pct/100)^2
 // This gives fine control at the low end (FT8 sweet spot ~10-20%)
 // and full range at the top. Slider 14% ≈ 0.02 gain, 20% ≈ 0.04 gain.
@@ -16813,6 +16814,7 @@ if (jtcatTxGainSlider) {
     var pct = parseInt(jtcatTxGainSlider.value, 10);
     jtcatTxGainVal.textContent = pct + '%';
     jtcatTxGainLevel = txPwrToGain(pct);
+    if (jtcatTxGainNode) jtcatTxGainNode.gain.value = jtcatTxGainLevel;
   });
 }
 // Accept RX gain from popout or ECHOCAT
@@ -16826,6 +16828,7 @@ window.api.onJtcatSetRxGain(function(level) {
 // Accept TX gain from popout or ECHOCAT
 window.api.onJtcatSetTxGain(function(level) {
   jtcatTxGainLevel = level;
+  if (jtcatTxGainNode) jtcatTxGainNode.gain.value = level;
   if (jtcatTxGainSlider) {
     jtcatTxGainSlider.value = gainToTxPwr(level);
     jtcatTxGainVal.textContent = gainToTxPwr(level) + '%';
@@ -18083,17 +18086,19 @@ async function playJtcatTxAudio(data) {
 
     var source = jtcatTxAudioCtx.createBufferSource();
     source.buffer = buffer;
-    // TX Power gain node — attenuates FT8 tone to prevent ALC overdrive
-    var txGain = jtcatTxAudioCtx.createGain();
-    txGain.gain.value = jtcatTxGainLevel;
-    source.connect(txGain);
-    txGain.connect(jtcatTxAudioCtx.destination);
+    // TX Power gain node — attenuates FT8 tone to prevent ALC overdrive.
+    // Stored globally so slider changes during TX take effect immediately.
+    jtcatTxGainNode = jtcatTxAudioCtx.createGain();
+    jtcatTxGainNode.gain.value = jtcatTxGainLevel;
+    source.connect(jtcatTxGainNode);
+    jtcatTxGainNode.connect(jtcatTxAudioCtx.destination);
 
     var txDone = false;
     function finishTx() {
       if (txDone) return;
       txDone = true;
       jtcatTxPlaying = false;
+      jtcatTxGainNode = null;
       window.api.jtcatTxComplete();
       console.log('[JTCAT] TX audio playback complete');
     }

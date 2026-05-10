@@ -13778,6 +13778,10 @@ app.whenReady().then(() => {
         }
       });
     });
+    // Brief pause so the OS fully releases the test port before reconnecting
+    await new Promise((r) => setTimeout(r, 300));
+    if (!settings.enableWsjtx) connectCat();
+    return result;
   });
 
   ipcMain.handle('test-icom-civ', async (_e, config) => {
@@ -13870,6 +13874,10 @@ app.whenReady().then(() => {
         if (err && !settled) { settled = true; clearTimeout(timeout); resolve({ success: false, error: err.message }); }
       });
     });
+    // Brief pause so the OS fully releases the test port before reconnecting
+    await new Promise((r) => setTimeout(r, 300));
+    if (!settings.enableWsjtx) connectCat();
+    return result;
   });
 
   ipcMain.handle('test-hamlib', async (_e, config) => {
