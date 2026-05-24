@@ -11787,6 +11787,20 @@ window.api.onCatAlc((val) => {
   alcTextEl.style.color = color;
 });
 
+window.api.onCatPwrMeter((frac) => {
+  if (meterBoxVisible) meterBox.classList.remove('hidden');
+  // Show TX power fraction (0-1) in the ALC row when native ALC is unavailable.
+  // Only overrides the ALC display if the backend returned a non-zero value — so
+  // rigs with real ALC keep their ALC reading, while the X6200/X6100 backend
+  // (which always returns ALC=0) shows power output instead.
+  if (frac <= 0) return;
+  const pct = Math.min(1, frac);
+  const color = pct < 0.5 ? '#4ecca3' : pct < 0.85 ? '#ffd740' : '#e94560';
+  drawMeterBar(alcBarCanvas, pct, color);
+  alcTextEl.textContent = Math.round(pct * 100) + '%';
+  alcTextEl.style.color = color;
+});
+
 window.api.onCatStatus((s) => {
   if (!s.connected) meterBox.classList.add('hidden');
 });
@@ -17346,6 +17360,7 @@ if (jtcatRxGainSlider) {
 var jtcatTxGainSlider = document.getElementById('jtcat-tx-gain');
 var jtcatTxGainVal = document.getElementById('jtcat-tx-gain-val');
 var jtcatTxGainLevel = 1.0;
+var jtcatTxGainNode = null; // live GainNode during TX — updated by slider in real time
 // TX Pwr uses a square curve: gain = (pct/100)^2
 // This gives fine control at the low end (FT8 sweet spot ~10-20%)
 // and full range at the top. Slider 14% ≈ 0.02 gain, 20% ≈ 0.04 gain.
@@ -17357,6 +17372,7 @@ if (jtcatTxGainSlider) {
     var pct = parseInt(jtcatTxGainSlider.value, 10);
     jtcatTxGainVal.textContent = pct + '%';
     jtcatTxGainLevel = txPwrToGain(pct);
+    if (jtcatTxGainNode) jtcatTxGainNode.gain.value = jtcatTxGainLevel;
   });
 }
 // Accept RX gain from popout or ECHOCAT
@@ -17370,6 +17386,7 @@ window.api.onJtcatSetRxGain(function(level) {
 // Accept TX gain from popout or ECHOCAT
 window.api.onJtcatSetTxGain(function(level) {
   jtcatTxGainLevel = level;
+  if (jtcatTxGainNode) jtcatTxGainNode.gain.value = level;
   if (jtcatTxGainSlider) {
     jtcatTxGainSlider.value = gainToTxPwr(level);
     jtcatTxGainVal.textContent = gainToTxPwr(level) + '%';
@@ -18673,16 +18690,17 @@ async function playJtcatTxAudio(data) {
     var source = jtcatTxAudioCtx.createBufferSource();
     source.buffer = buffer;
     // TX Power gain node — attenuates FT8 tone to prevent ALC overdrive
-    var txGain = jtcatTxAudioCtx.createGain();
-    txGain.gain.value = jtcatTxGainLevel;
-    source.connect(txGain);
-    txGain.connect(jtcatTxAudioCtx.destination);
+    jtcatTxGainNode = jtcatTxAudioCtx.createGain();
+    jtcatTxGainNode.gain.value = jtcatTxGainLevel;
+    source.connect(jtcatTxGainNode);
+    jtcatTxGainNode.connect(jtcatTxAudioCtx.destination);
 
     var txDone = false;
     function finishTx() {
       if (txDone) return;
       txDone = true;
       jtcatTxPlaying = false;
+      jtcatTxGainNode = null;
       window.api.jtcatTxComplete();
       console.log('[JTCAT] TX audio playback complete');
     }

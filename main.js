@@ -905,6 +905,11 @@ function sendCatAlc(val) {
   if (remoteServer && remoteServer.running) remoteServer.sendToClient({ type: 'alc', value: val });
 }
 
+function sendCatPwrMeter(watts) {
+  if (win && !win.isDestroyed()) win.webContents.send('cat-pwrmeter', watts);
+  if (vfoPopoutWin && !vfoPopoutWin.isDestroyed()) vfoPopoutWin.webContents.send('cat-pwrmeter', watts);
+}
+
 // Broadcast full rig control state to renderer and ECHOCAT
 function broadcastRigState() {
   const rigType = detectRigType();
@@ -1071,6 +1076,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     // Phase 4: K4 audio over the same TCP socket. type-0x01 frames carry
     // Opus-encoded RX audio (stereo, L=MAIN, R=SUB, 12 kHz). Decode and
     // route through the same pipelines SmartSDR Direct uses so ECHOCAT
@@ -1120,6 +1126,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     sendCatLog(`Connecting to rigctld on 127.0.0.1:${rigctldPort}`);
     transport.connect({ host: '127.0.0.1', port: rigctldPort });
 
@@ -1142,6 +1149,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     const host = target.host || '127.0.0.1';
     const port = target.port || 4532;
     sendCatLog(`Connecting to remote rigctld on ${host}:${port}`);
@@ -1163,6 +1171,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     sendCatLog(`Connecting to Icom on ${target.path}`);
     // Default DTR/RTS to LOW on the main CAT port. USB-CDC serial defaults
     // DTR high at open, but many Icom rigs (IC-7300, MK II, etc.) can be
@@ -1199,6 +1208,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     const host = target.host || '127.0.0.1';
     const port = target.port || 50001;
     sendCatLog(`Connecting to Icom CI-V over TCP on ${host}:${port}`);
@@ -1227,6 +1237,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     transport.on('log', (m) => sendCatLog(m));
     const host = target.host || '127.0.0.1';
     const controlPort = target.controlPort || target.port || 50001;
@@ -1258,6 +1269,7 @@ async function connectCat() {
     cat.on('smeter', sendCatSmeter);
     cat.on('swr', sendCatSwr);
     cat.on('alc', sendCatAlc);
+    cat.on('pwrmeter', sendCatPwrMeter);
     sendCatLog(`Connecting to ${model.brand || 'radio'} on ${target.path}`);
     transport.connect({ path: target.path, baudRate: target.baudRate || 9600, dtrOff: target.dtrOff, connectDelay: model.connectDelay });
   }
@@ -15185,7 +15197,7 @@ app.whenReady().then(() => {
     // Wait for OS to fully release the serial port
     await new Promise((r) => setTimeout(r, 500));
 
-    return new Promise((resolve) => {
+    const result = await new Promise((resolve) => {
       let settled = false;
       let buf = '';
       const port = new SerialPort({
@@ -15254,6 +15266,10 @@ app.whenReady().then(() => {
         }
       });
     });
+    // Brief pause so the OS fully releases the test port before reconnecting
+    await new Promise((r) => setTimeout(r, 300));
+    if (!settings.enableWsjtx) connectCat();
+    return result;
   });
 
   ipcMain.handle('test-icom-civ', async (_e, config) => {
@@ -15265,7 +15281,7 @@ app.whenReady().then(() => {
 
     await new Promise((r) => setTimeout(r, 500));
 
-    return new Promise((resolve) => {
+    const result = await new Promise((resolve) => {
       let settled = false;
       const radioAddr = civAddress || 0x94;
       const ctrlAddr = 0xE0;
@@ -15346,6 +15362,10 @@ app.whenReady().then(() => {
         if (err && !settled) { settled = true; clearTimeout(timeout); resolve({ success: false, error: err.message }); }
       });
     });
+    // Brief pause so the OS fully releases the test port before reconnecting
+    await new Promise((r) => setTimeout(r, 300));
+    if (!settings.enableWsjtx) connectCat();
+    return result;
   });
 
   ipcMain.handle('test-hamlib', async (_e, config) => {
