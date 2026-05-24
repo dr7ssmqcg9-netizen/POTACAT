@@ -18,13 +18,16 @@ let enableSplitView = true; // allow Table+Map simultaneously
 // User preferences (loaded from settings)
 let distUnit = 'mi';    // 'mi' or 'km'
 let watchlist = []; // parsed watchlist rules: [{ callsign, band, mode }]
-let maxAgeMin = 5;       // max spot age in minutes
+let maxAgeMin = 5;       // max spot age in minutes (POTA, LLOTA, WWFF)
 let sotaMaxAgeMin = 30;  // SOTA max spot age in minutes
+let dxcMaxAgeMin = 15;   // DX cluster max spot age in minutes — DX spots aren't re-posted like POTA
+let maxDistMi = 0;       // max distance in miles (0 = no limit)
 let scanDwell = 7;       // seconds per frequency during scan
 let enablePota = true;
 let enableSota = false;
 let enableWwff = false;
 let enableLlota = false;
+let enableTiles = false;
 let enableDxcc = false;
 let enableCluster = false;
 let enableCwSpots = false;
@@ -42,7 +45,7 @@ let showHiddenSpots = false;
 const HIDDEN_SPOTS_KEY = 'pota-cat-hidden-spots';
 let hiddenSpots = {};
 try { hiddenSpots = JSON.parse(localStorage.getItem(HIDDEN_SPOTS_KEY)) || {}; } catch { hiddenSpots = {}; }
-// Migrate legacy format (bare number/Infinity → { "*": value })
+// Migrate legacy format (bare number/Infinity -> { "*": value })
 for (const call of Object.keys(hiddenSpots)) {
   if (typeof hiddenSpots[call] === 'number' || hiddenSpots[call] === Infinity) {
     hiddenSpots[call] = { '*': hiddenSpots[call] };
@@ -61,7 +64,7 @@ function pruneHiddenSpots() {
   }
   if (changed) saveHiddenSpots();
 }
-function isSpotHidden(callsign, freqStr) {
+function isSpotHidden(callsign, freqStr, band) {
   const entry = hiddenSpots[callsign.toUpperCase()];
   if (!entry) return false;
   const now = Date.now();
@@ -73,6 +76,13 @@ function isSpotHidden(callsign, freqStr) {
     const fKey = String(Math.round(parseFloat(freqStr)));
     const fExp = entry[fKey];
     if (fExp === Infinity || (fExp && fExp > now)) return true;
+  }
+  // Check band-specific hide (set by the Hide button — survives a QSY within
+  // the same band but auto-lifts the moment the station appears on a different
+  // band, which is what activators asked for).
+  if (band) {
+    const bExp = entry['band:' + band];
+    if (bExp === Infinity || (bExp && bExp > now)) return true;
   }
   return false;
 }
@@ -98,28 +108,112 @@ let n1mmRst = false; // N1MM-style single-field RST inputs
 let defaultPower = 100;
 let tuneClick = false;
 let enableSplit = false;
+
+// Status-bar SPLIT indicator. Visible whenever enableSplit is true so the
+// operator notices the state — accidental enables (e.g. KQ4MHD's stuck-on-
+// across-sessions report 2026-04-30) are otherwise silent. Click prompts to
+// disable; legitimate split users still have Settings → Spots → Enable
+// split mode.
+function updateSplitIndicator() {
+  const el = document.getElementById('split-indicator');
+  if (!el) return;
+  el.classList.toggle('hidden', !enableSplit);
+}
+
 let activeRigName = ''; // name of the currently active rig profile
-let workedQsos = new Map(); // callsign → [{date, ref}] from QSO log
+let workedQsos = new Map(); // callsign -> [{date, ref}] from QSO log
 let donorCallsigns = new Set(); // supporter callsigns from potacat.com
 let expeditionCallsigns = new Set(); // active DX expeditions from Club Log + danplanet
-let expeditionMeta = new Map(); // callsign → { entity, startDate, endDate, description }
+let expeditionMeta = new Map(); // callsign -> { entity, startDate, endDate, description }
 let activeEvents = [];                // events from remote endpoint
-let eventCallsignMap = new Map();     // callsign pattern → event id (for badge matching)
+let eventCallsignMap = new Map();     // callsign pattern -> event id (for badge matching)
 let eventOverlayOpen = false;
 let hideWorked = false;
 let workedParksSet = new Set(); // park references from CSV for fast lookup
-let workedParksData = new Map(); // reference → full park data for stats
+let workedParksData = new Map(); // reference -> full park data for stats
+let creditedParksSet = new Set(); // POTA-credited subset (from pota.app CSV only)
+let strictAtno = false; // K0OTC: when true, NEW = absent from creditedParks (POTA CSV) rather than worked
+// True if the spot's park hasn't been credited (or worked, in default mode) by the user.
+// Centralizes the rule the 7+ call sites used to inline: workedParksSet.size > 0 && !workedParksSet.has(ref).
+function isAtnoRef(ref) {
+  if (!ref) return false;
+  // Strict mode only meaningful when the POTA CSV actually loaded —
+  // otherwise the user has no credited set to compare against and we'd
+  // mark every park NEW. Fall back to the workedParks behavior.
+  if (strictAtno && creditedParksSet.size > 0) return !creditedParksSet.has(ref);
+  return workedParksSet.size > 0 && !workedParksSet.has(ref);
+}
 let hideWorkedParks = false;
+let hideWorkedCallRef = false; // strict: hide only when CALL + REF + UTC-date + BAND + MODE all match a logged QSO
+let prioritizeNewParks = false; // sort unworked-park spots to the top of the table
 let hideQrt = true; // hide spots with QRT in comments (default on)
 let showBearing = false;
 let respotDefault = true; // default: re-spot on POTA after logging
-let respotTemplate = '{rst} in {QTH} 73s {mycallsign} via POTACAT'; // park re-spot comment template
-let dxRespotTemplate = 'Heard in {QTH} 73s {mycallsign} via POTACAT'; // DX cluster spot comment template
+// Per-network re-spot templates (Chris NR9Q request). Empty WWFF/LLOTA fall back
+// to the POTA template so a single-template user keeps prior behavior.
+let respotTemplate = '{rst} in {QTH} 73s {mycallsign} via POTACAT'; // POTA template (also fallback)
+let wwffRespotTemplate = ''; // empty = use respotTemplate
+let llotaRespotTemplate = ''; // empty = use respotTemplate
+let dxRespotTemplate = 'Heard in {QTH} 73s {mycallsign} via POTACAT'; // DX cluster
 let quickRespotTemplate = 'Heard strong in {QTH}; 73s {callsign} via POTACAT'; // legacy — migrated below
+function respotTemplateFor(network) {
+  // network: 'pota' | 'wwff' | 'llota' | 'dxc'
+  if (network === 'dxc') return dxRespotTemplate;
+  if (network === 'wwff') return wwffRespotTemplate || respotTemplate;
+  if (network === 'llota') return llotaRespotTemplate || respotTemplate;
+  return respotTemplate; // pota or default
+}
 let grid = ''; // home grid square for {QTH} template substitution
 let myCallsign = '';
 let lastTunedSpot = null; // last clicked/tuned spot for quick respot
 let activatorSettingsPanelOpen = false; // hoisted to avoid TDZ in closeActivatorSettingsPanel()
+
+// Cache of the last set we pushed to JTCAT — short "call|new?" signature so
+// we can skip no-op sends. render() runs on every tick and spot update, but
+// the filtered set usually only changes a few times a minute.
+let _lastJtcatHighlightSig = '';
+
+// Mirrors Table View's filtered spots into the bandspread popout, plus a
+// hint about which band the user is "on": the band of the only band present
+// in filtered, or the band of the current radio frequency if multi-band.
+// Cheap no-op when the popout isn't open.
+let _bandspreadPopoutOpen = false;
+function pushBandspreadView(filtered) {
+  if (!_bandspreadPopoutOpen || !window.api || !window.api.bandspreadPopoutPush) return;
+  const bands = new Set();
+  for (const s of filtered) if (s.band) bands.add(s.band);
+  let band = null;
+  if (bands.size === 1) {
+    band = bands.values().next().value;
+  } else if (typeof radioFreqKhz === 'number' && radioFreqKhz > 0) {
+    band = freqToBandActivator(radioFreqKhz) || null;
+  }
+  try { window.api.bandspreadPopoutPush({ spots: filtered, band }); } catch {}
+}
+
+function pushJtcatSpotsHighlight(filtered) {
+  if (!window.api || !window.api.jtcatSpotsHighlight) return;
+  const calls = [];
+  const seen = new Set();
+  for (const s of filtered) {
+    // POTA/WWFF only — JTCAT highlight is about activator calls, not DX
+    // cluster spots or RBN watch hits.
+    if (s.source !== 'pota' && s.source !== 'wwff') continue;
+    const call = (s.callsign || '').toUpperCase();
+    if (!call || seen.has(call)) continue;
+    seen.add(call);
+    calls.push({
+      call,
+      reference: s.reference || '',
+      isNewPark: (s.source === 'pota' || s.source === 'wwff') && isAtnoRef(s.reference),
+    });
+  }
+  // Cheap signature for dedup
+  const sig = calls.map(c => c.call + (c.isNewPark ? '!' : '')).join(',');
+  if (sig === _lastJtcatHighlightSig) return;
+  _lastJtcatHighlightSig = sig;
+  try { window.api.jtcatSpotsHighlight({ calls }); } catch {}
+}
 
 /** Send tuned spot info to VFO popout */
 function notifyVfoTunedSpot(spot) {
@@ -127,18 +221,37 @@ function notifyVfoTunedSpot(spot) {
   // Find all activators on same frequency
   const sameFreq = allSpots.filter(s => s.frequency === spot.frequency);
   const spots = sameFreq.length > 0 ? sameFreq : [spot];
-  // Build array of operator data
-  const ops = spots.map(s => ({
-    callsign: s.callsign || '',
-    reference: s.reference || '',
-    parkName: s.parkName || '',
-    source: s.source || '',
-    wpm: s.wpm || null,
-  }));
+  // Build array of operator data. For net spots we also forward band/mode/
+  // comments so the popout can render an HF NET card instead of a QRZ card.
+  const ops = spots.map(s => {
+    // Activator dupe check — same call + band + mode + UTC day already in
+    // this activation's contact list. POTA scoring counts each combination
+    // once, so flagging it on the popout op-card lets the activator skip
+    // the QSO instead of logging it twice. (Rohnboy request.)
+    const dupe = isActivatorDupe(s.callsign, parseFloat(s.frequency), s.mode);
+    return {
+      callsign: s.callsign || '',
+      reference: s.reference || '',
+      parkName: s.parkName || '',
+      source: s.source || '',
+      wpm: s.wpm || null,
+      bearing: (typeof s.bearing === 'number' && isFinite(s.bearing)) ? s.bearing : null,
+      isDupe: !!dupe,
+      dupeDetail: dupe ? {
+        when: dupe.timestamp || '',
+        freq: dupe.frequency || '',
+        mode: dupe.mode || '',
+      } : null,
+      // Net-only fields (harmless on other sources; popout keys off source==='net')
+      band: s.band || '',
+      mode: s.mode || '',
+      comments: s.comments || '',
+    };
+  });
   window.api.vfoTunedSpot({ ops });
-  // QRZ lookup for each operator
+  // QRZ lookup for each real operator (skip nets — their callsign is the net name).
   const pending = ops.map((op, i) => {
-    if (!op.callsign) return Promise.resolve();
+    if (!op.callsign || op.source === 'net') return Promise.resolve();
     return window.api.qrzLookup(op.callsign).then(info => {
       if (info) {
         const first = cleanQrzName(info.nickname) || cleanQrzName(info.fname);
@@ -164,16 +277,62 @@ let dxccData = null;  // { entities: [...] } from main process
 let enableWsjtx = false;
 let wsjtxDecodes = []; // recent decodes from WSJT-X (FIFO, max 50)
 let wsjtxState = null; // last WSJT-X status (freq, mode, etc.)
-const qrzData = new Map(); // callsign → { fname, name, addr2, state, country }
+const qrzData = new Map(); // callsign -> { fname, name, addr2, state, country }
 let qrzFullName = false; // show first+last or just first
 
 // --- Activator Mode State ---
 let appMode = 'hunter'; // 'hunter' or 'activator'
-let activatorParkRefs = [];   // [{ref:'K-1234', name:'Cedar Falls SP'}, ...]  max 3
+let activatorParkRefs = [];   // [{ref:'K-1234', name:'Cedar Falls SP'}, ...]  max MAX_N_FER
 let activatorCrossRefs = [];  // [{program:'WWFF', ref:'KFF-1234'}, {program:'LLOTA', ref:'US-0001'}]
 let activatorParkGrid = '';   // Maidenhead grid for active park (auto from lat/lon, user-editable)
-let hunterParkRefs = [];      // [{ref:'K-5678', name:'Shenandoah NF'}]  max 3, resets per QSO
+let hunterParkRefs = [];      // [{ref:'K-5678', name:'Shenandoah NF'}]  max MAX_N_FER, resets per QSO
 let activatorContacts = []; // in-memory QSO list for current activation session
+
+// Look up whether `call` would be a POTA dupe in the current activation —
+// same call + same band + same mode + same UTC day. Returns the matching
+// contact entry (with timestamp / frequency / mode for the tooltip) or null.
+// Only meaningful while activationActive; outside an activation we never flag
+// dupes so plain-hunting users don't see false alarms. (Rohnboy request)
+function isActivatorDupe(call, freqKhz, mode) {
+  if (!activationActive || !call) return null;
+  if (!activatorContacts.length) return null;
+  const upper = String(call).toUpperCase().trim();
+  if (!upper) return null;
+  const band = freqKhz ? freqToBandActivator(Math.round(parseFloat(freqKhz))) : null;
+  const m = (mode || '').toUpperCase();
+  // Treat USB / LSB as SSB for dupe purposes — POTA's submission resolves all
+  // three to the same SSB row, and operators frequently log one as the other.
+  const normalizeMode = (x) => {
+    const u = (x || '').toUpperCase();
+    if (u === 'USB' || u === 'LSB') return 'SSB';
+    return u;
+  };
+  const targetMode = normalizeMode(m);
+  const now = new Date();
+  const todayUtc = now.getUTCFullYear().toString() +
+    String(now.getUTCMonth() + 1).padStart(2, '0') +
+    String(now.getUTCDate()).padStart(2, '0');
+  for (const c of activatorContacts) {
+    if (!c.callsign || c.callsign.toUpperCase() !== upper) continue;
+    // Compare modes (normalized)
+    if (targetMode && c.mode && normalizeMode(c.mode) !== targetMode) continue;
+    // Compare bands (derived from the stored kHz frequency)
+    if (band && c.frequency) {
+      const cb = freqToBandActivator(Math.round(parseFloat(c.frequency)));
+      if (cb !== band) continue;
+    }
+    // Compare UTC date
+    const ts = c.timestamp ? new Date(c.timestamp) : null;
+    if (ts) {
+      const ud = ts.getUTCFullYear().toString() +
+        String(ts.getUTCMonth() + 1).padStart(2, '0') +
+        String(ts.getUTCDate()).padStart(2, '0');
+      if (ud !== todayUtc) continue;
+    }
+    return c;
+  }
+  return null;
+}
 let activatorFreqKhz = 0;  // from CAT
 let activationActive = false; // true while activation is running
 let activationStartTime = 0;  // Date.now() when activation started
@@ -185,21 +344,25 @@ function primaryParkRef() { return activatorParkRefs[0]?.ref || ''; }
 /** Get primary activator park name */
 function primaryParkName() { return activatorParkRefs[0]?.name || ''; }
 
-/** Clean up QRZ name: title-case, drop trailing single-letter initial */
+/** Clean up QRZ name: title-case fully-uppercase / fully-lowercase
+ *  input, drop trailing single-letter middle initial, preserve names
+ *  that already have mixed case (McDonald, O'Brien, diSilva).
+ *  Mirrors lib/qrz.js's cleanQrzName — source-of-truth lives there. */
 function cleanQrzName(raw) {
   if (!raw) return '';
   const parts = raw.trim().split(/\s+/);
-  // Drop trailing single-letter initial (e.g. "Larry P" → "Larry", "Larry P." → "Larry")
-  // But keep leading single letter (e.g. "J Doug" stays)
   if (parts.length > 1 && /^[A-Za-z]\.?$/.test(parts[parts.length - 1])) {
     parts.pop();
   }
-  // Title-case each part: first letter upper, rest lower
-  return parts.map(p => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase()).join(' ');
+  const joined = parts.join(' ');
+  const hasLower = /[a-z]/.test(joined);
+  const hasUpper = /[A-Z]/.test(joined);
+  if (hasLower && hasUpper) return joined;
+  return joined.toLowerCase().replace(/(^|[\s\-'])([a-z])/g, (_, sep, ch) => sep + ch.toUpperCase());
 }
 
 /** Auto-prepend POTA country prefix to bare park numbers based on callsign.
- *  e.g. callsign "W1AW" + ref "1234" → "US-1234", "VE3ABC" + "5678" → "VE-5678" */
+ *  e.g. callsign "W1AW" + ref "1234" -> "US-1234", "VE3ABC" + "5678" -> "VE-5678" */
 function autoPotaPrefix(ref, callsign) {
   if (!ref) return ref;
   // Already has a prefix (contains letters before a dash)
@@ -224,6 +387,25 @@ function qrzDisplayName(info) {
   return [first, last].filter(Boolean).join(' ');
 }
 
+/** Display name with a location suffix for the bottom banner logger.
+ *  US ops get " · US-NY", DX ops get " · Germany", etc. (W9TEF request) */
+function qrzNameAndLocation(info) {
+  const name = qrzDisplayName(info);
+  if (!info) return name;
+  const country = (info.country || '').trim();
+  const state = (info.state || '').trim();
+  let loc = '';
+  if (state && /^united states|^usa$/i.test(country)) {
+    loc = `US-${state.toUpperCase()}`;
+  } else if (country) {
+    loc = country;
+  } else if (state) {
+    loc = state;
+  }
+  if (!loc) return name;
+  return name ? `${name} \u00B7 ${loc}` : loc;
+}
+
 // --- Scan state ---
 // --- Radio frequency tracking ---
 let radioFreqKhz = null;
@@ -233,6 +415,11 @@ let scanning = false;
 let scanTimer = null;
 let scanIndex = 0;
 let scanSkipped = new Set(); // "callsign\tfrequency" keys to skip
+// Frequencies dwelled on in the current pass through the scan list. Lets us
+// skip a second 14304 spot lower in the list when we already dwelled on an
+// earlier 14304 spot this cycle (atvfool issue #23). Cleared when the pass
+// wraps back to the top, or when scan stops/starts.
+let scanVisitedFreqs = new Set();
 let scanForceUnskipped = new Set(); // "callsign\tfrequency" keys force-unskipped by user
 let pendingSpots = null;     // buffered spots during scan
 
@@ -250,6 +437,7 @@ const spotsPota = document.getElementById('spots-pota');
 const spotsSota = document.getElementById('spots-sota');
 const spotsWwff = document.getElementById('spots-wwff');
 const spotsLlota = document.getElementById('spots-llota');
+const spotsTiles = document.getElementById('spots-tiles');
 const spotsCluster = document.getElementById('spots-cluster');
 const spotsCwSpots = document.getElementById('spots-cwspots');
 const spotsRbn = document.getElementById('spots-rbn');
@@ -258,6 +446,12 @@ const spotsDxe = document.getElementById('spots-dxe');
 const spotsHideWorked = document.getElementById('spots-hide-worked');
 const spotsHideParks = document.getElementById('spots-hide-parks');
 const spotsHideParksLabel = document.getElementById('spots-hide-parks-label');
+const spotsHideCallRef = document.getElementById('spots-hide-callref');
+const spotsHideCallRefLabel = document.getElementById('spots-hide-callref-label');
+const spotsPrioritizeNew = document.getElementById('spots-prioritize-new');
+const spotsPrioritizeNewLabel = document.getElementById('spots-prioritize-new-label');
+const spotsStrictAtno = document.getElementById('spots-strict-atno');
+const spotsStrictAtnoLabel = document.getElementById('spots-strict-atno-label');
 const spotsHideOob = document.getElementById('spots-hide-oob');
 const spotsHideQrt = document.getElementById('spots-hide-qrt');
 const spotsShowHidden = document.getElementById('spots-show-hidden');
@@ -272,15 +466,24 @@ const settingsCancel = document.getElementById('settings-cancel');
 const setGrid = document.getElementById('set-grid');
 const setDistUnit = document.getElementById('set-dist-unit');
 const setMaxAge = document.getElementById('set-max-age');
+const setMaxDist = document.getElementById('set-max-dist');
+const setMaxDistUnit = document.getElementById('set-max-dist-unit');
 const setSotaMaxAge = document.getElementById('set-sota-max-age');
+const setDxcMaxAge = document.getElementById('set-dxc-max-age');
 const setRefreshInterval = document.getElementById('set-refresh-interval');
 const setScanDwell = document.getElementById('set-scan-dwell');
 const setWatchlist = document.getElementById('set-watchlist');
+const setRespotTemplate = document.getElementById('set-respot-template');
+const setWwffRespotTemplate = document.getElementById('set-wwff-respot-template');
+const setLlotaRespotTemplate = document.getElementById('set-llota-respot-template');
+const setDxRespotTemplate = document.getElementById('set-dx-respot-template');
 const setEnablePota = document.getElementById('set-enable-pota');
 const setEnableSota = document.getElementById('set-enable-sota');
 const setEnableWwff = document.getElementById('set-enable-wwff');
 const setEnableLlota = document.getElementById('set-enable-llota');
+const setEnableTiles = document.getElementById('set-enable-tiles');
 const setCwXit = document.getElementById('set-cw-xit');
+const setCwXitShiftVfo = document.getElementById('set-cw-xit-shift-vfo');
 const setCwFilter = document.getElementById('set-cw-filter');
 const setSsbFilter = document.getElementById('set-ssb-filter');
 const setDigitalFilter = document.getElementById('set-digital-filter');
@@ -332,6 +535,10 @@ const setRigctldnetHost = document.getElementById('set-rigctldnet-host');
 const setRigctldnetPort = document.getElementById('set-rigctldnet-port');
 const setTcpcatHost = document.getElementById('set-tcpcat-host');
 const setTcpcatPort = document.getElementById('set-tcpcat-port');
+const k4networkConfig = document.getElementById('k4network-config');
+const setK4networkHost = document.getElementById('set-k4network-host');
+const setK4networkPort = document.getElementById('set-k4network-port');
+const setK4networkPassword = document.getElementById('set-k4network-password');
 const setFlexSlice = document.getElementById('set-flex-slice');
 const setSerialcatPort = document.getElementById('set-serialcat-port');
 const setSerialcatPortManual = document.getElementById('set-serialcat-port-manual');
@@ -355,6 +562,9 @@ const setRigPortManual = document.getElementById('set-rig-port-manual');
 const setRigBaud = document.getElementById('set-rig-baud');
 const setRigDtrOff = document.getElementById('set-rig-dtr-off');
 const setRigctldPort = document.getElementById('set-rigctld-port');
+const setRigPttPort = document.getElementById('set-rig-ptt-port');
+const setRigPttPortManual = document.getElementById('set-rig-ptt-port-manual');
+const setRigPttType = document.getElementById('set-rig-ptt-type');
 const setRigSearch = document.getElementById('set-rig-search');
 const hamlibTestBtn = document.getElementById('hamlib-test-btn');
 const hamlibTestResult = document.getElementById('hamlib-test-result');
@@ -442,11 +652,13 @@ const CLUSTER_PRESETS = [
   { name: 'W6CUA', host: 'w6cua.no-ip.org', port: 7300 },
   { name: 'G6NHU', host: 'dxspider.co.uk', port: 7300 },
   { name: 'EA4RCH', host: 'dxfun.com', port: 8000 },
+  { name: 'EA2CW',  host: 'cluster.gautxori.com', port: 7373 },
   { name: 'DA0BCC', host: 'dx.da0bcc.de', port: 7300 },
   { name: 'PI4CC', host: 'dxc.pi4cc.nl', port: 8000 },
   { name: 'WA9PIE', host: 'dxc.wa9pie.net', port: 7373 },
   { name: 'W0MU', host: 'dxc.w0mu.net', port: 7373 },
   { name: 'OH2AQ', host: 'oh2aq.kolumbus.fi', port: 8000 },
+  { name: 'S50CLX', host: 's50clx.si', port: 41112 },
 ];
 const CW_SPOTS_PRESETS = [
   { name: 'CW Club Spotter (all clubs)', host: 'rbn.telegraphy.de', port: 7000 },
@@ -491,6 +703,7 @@ let dirActiveTab = 'nets'; // 'nets' or 'swl'
 // Directory View (top-level)
 const viewDirectoryBtn = document.getElementById('view-directory-btn');
 const directoryView = document.getElementById('directory-view');
+const viewConditionsBtn = document.getElementById('view-conditions-btn');
 const dirvTabNets = document.getElementById('dirv-tab-nets');
 const dirvTabSwl = document.getElementById('dirv-tab-swl');
 const dirvSearch = document.getElementById('dirv-search');
@@ -529,6 +742,7 @@ const jtcatTxFreqInput = document.getElementById('jtcat-tx-freq');
 const jtcatRxFreqInput = document.getElementById('jtcat-rx-freq');
 const jtcatEnableTxBtn = document.getElementById('jtcat-enable-tx');
 const jtcatHaltTxBtn = document.getElementById('jtcat-halt-tx');
+const jtcatTuneBtn = document.getElementById('jtcat-tune');
 const jtcatLogQsoBtn = document.getElementById('jtcat-log-qso');
 const jtcatTxMsgText = document.getElementById('jtcat-tx-msg-text');
 const jtcatTxSlotSelect = document.getElementById('jtcat-tx-slot');
@@ -551,7 +765,7 @@ let jtcatCurrentBand = '20m';
 let jtcatCqFilter = false;
 // QSO state machine
 let jtcatQso = null; // { call, grid, phase, txMsg, report, rrReport, txRetries }
-// phase: 'reply' → 'report' → 'r+report' → '73' → 'done'
+// phase: 'reply' -> 'report' -> 'r+report' -> '73' -> 'done'
 var JTCAT_MAX_CQ_RETRIES = 15;   // ~3.75 min of CQ on FT8 before giving up
 var JTCAT_MAX_QSO_RETRIES = 6;   // per-phase retry limit during QSO exchange
 const setPotaParksPath = document.getElementById('set-pota-parks-path');
@@ -602,9 +816,31 @@ const setLogbookHost = document.getElementById('set-logbook-host');
 const setLogbookPort = document.getElementById('set-logbook-port');
 const logbookHelp = document.getElementById('logbook-help');
 const logbookWavelogConfig = document.getElementById('logbook-wavelog-config');
+const logbookLog4omConfig = document.getElementById('logbook-log4om-config');
+const setLog4omWsjtxBinary = document.getElementById('set-log4om-wsjtx-binary');
 const setWavelogUrl = document.getElementById('set-wavelog-url');
 const setWavelogApiKey = document.getElementById('set-wavelog-api-key');
 const setWavelogStationId = document.getElementById('set-wavelog-station-id');
+const setExtraUdp = document.getElementById('set-extra-udp');
+const extraUdpConfig = document.getElementById('extra-udp-config');
+const setExtraUdpHost = document.getElementById('set-extra-udp-host');
+const setExtraUdpPort = document.getElementById('set-extra-udp-port');
+const setExtraUdpFormat = document.getElementById('set-extra-udp-format');
+if (setExtraUdp) {
+  setExtraUdp.addEventListener('change', () => {
+    extraUdpConfig.classList.toggle('hidden', !setExtraUdp.checked);
+  });
+}
+const setFt8br = document.getElementById('set-ft8br');
+const ft8brConfig = document.getElementById('ft8br-config');
+const setFt8brHost = document.getElementById('set-ft8br-host');
+const setFt8brPort = document.getElementById('set-ft8br-port');
+const setFt8brComment = document.getElementById('set-ft8br-comment');
+if (setFt8br) {
+  setFt8br.addEventListener('change', () => {
+    ft8brConfig.classList.toggle('hidden', !setFt8br.checked);
+  });
+}
 const setDisableAutoUpdate = document.getElementById('set-disable-auto-update');
 const setEnableTelemetry = document.getElementById('set-enable-telemetry');
 const setLightMode = document.getElementById('set-light-mode');
@@ -621,9 +857,31 @@ const setQrzLogbook = document.getElementById('set-qrz-logbook');
 const qrzLogbookConfig = document.getElementById('qrz-logbook-config');
 const setQrzApiKey = document.getElementById('set-qrz-api-key');
 const qrzApiStatus = document.getElementById('qrz-api-status');
+// Panadapter & Bandscope source-set controls. Sync toggle reveals/hides the
+// per-source picks; the picks only matter when sync is off. See main.js
+// `panadapterAllowsSource` for the routing logic.
+const setPanadapterSyncTable = document.getElementById('set-panadapter-sync-table');
+const panadapterSourcesEl    = document.getElementById('panadapter-sources');
+const setPanadapterPota      = document.getElementById('set-panadapter-pota');
+const setPanadapterSota      = document.getElementById('set-panadapter-sota');
+const setPanadapterWwff      = document.getElementById('set-panadapter-wwff');
+const setPanadapterLlota     = document.getElementById('set-panadapter-llota');
+const setPanadapterCluster   = document.getElementById('set-panadapter-cluster');
+const setPanadapterRbn       = document.getElementById('set-panadapter-rbn');
+const setPanadapterCwSpots   = document.getElementById('set-panadapter-cwspots');
+const setPanadapterPskr      = document.getElementById('set-panadapter-pskr');
+const setPanadapterWsjtx     = document.getElementById('set-panadapter-wsjtx');
+function updatePanadapterSourcesVisibility() {
+  if (panadapterSourcesEl) {
+    panadapterSourcesEl.classList.toggle('hidden', !!setPanadapterSyncTable.checked);
+  }
+}
+if (setPanadapterSyncTable) {
+  setPanadapterSyncTable.addEventListener('change', updatePanadapterSourcesVisibility);
+}
+
 const setSmartSdrSpots = document.getElementById('set-smartsdr-spots');
 const smartSdrConfig = document.getElementById('smartsdr-config');
-const setSmartSdrHost = document.getElementById('set-smartsdr-host');
 const setSmartSdrMaxAge = document.getElementById('set-smartsdr-max-age');
 const setSmartSdrMaxSpots = document.getElementById('set-smartsdr-max-spots');
 const setKiwiHost1 = document.getElementById('set-kiwi-host-1');
@@ -678,8 +936,15 @@ const setRemotePttTimeout = document.getElementById('set-remote-ptt-timeout');
 const setSsbOverData = document.getElementById('set-ssb-over-data');
 const setRemoteCwEnabled = document.getElementById('set-remote-cw-enabled');
 const setRemoteStun = document.getElementById('set-remote-stun');
+const setAudioSource = document.getElementById('set-audio-source');
+const setTxEqEnabled = document.getElementById('set-tx-eq-enabled');
+const setTxEqPreset = document.getElementById('set-tx-eq-preset');
+const setTxEqPresetRow = document.getElementById('set-tx-eq-preset-row');
 const setCwKeyPort = document.getElementById('set-cw-key-port');
 const remoteUrlDisplay = document.getElementById('remote-url-display');
+// Mobile-app pairing UI (Phase 0 of native app)
+const echocatPairBtn = document.getElementById('echocat-pair-btn');
+const echocatPairedList = document.getElementById('echocat-paired-list');
 const remoteTxIndicator = document.getElementById('remote-tx-indicator');
 const jtcatTxIndicator = document.getElementById('jtcat-tx-indicator');
 // Club Station Mode
@@ -747,16 +1012,46 @@ function getRstDigits(id, fallback) {
 }
 
 function applyRstMode() {
-  // n1mmRst=true → show split-digit boxes, hide single fields
-  // n1mmRst=false (default) → show single fields, hide split-digit boxes
+  // n1mmRst=true -> show split-digit boxes, hide single fields
+  // n1mmRst=false (default) -> show single fields, hide split-digit boxes
   document.querySelectorAll('.rst-split-mode').forEach(el => el.classList.toggle('hidden', !n1mmRst));
   document.querySelectorAll('.rst-n1mm-mode').forEach(el => el.classList.toggle('hidden', n1mmRst));
 }
 const logTypePicker = document.getElementById('log-type-picker');
-const logRefInputSection = document.getElementById('log-ref-input-section');
-const logRefInput = document.getElementById('log-ref-input');
-const logRefName = document.getElementById('log-ref-name');
-let logSelectedType = '';
+const logMultiRefSection = document.getElementById('log-multi-ref-section');
+// Per-program ref inputs — multi-type spots show multiple rows simultaneously.
+// Order here matches priority for SIG/SIG_INFO selection (POTA > SOTA > WWFF > LLOTA).
+const LOG_OTA_TYPES = ['pota', 'sota', 'wwff', 'llota'];
+const logRefInputs = {
+  pota: document.getElementById('log-ref-pota'),
+  sota: document.getElementById('log-ref-sota'),
+  wwff: document.getElementById('log-ref-wwff'),
+  llota: document.getElementById('log-ref-llota'),
+};
+const logRefNames = {
+  pota: document.getElementById('log-ref-name-pota'),
+  sota: document.getElementById('log-ref-name-sota'),
+  wwff: document.getElementById('log-ref-name-wwff'),
+  llota: document.getElementById('log-ref-name-llota'),
+};
+const logRefRows = {};
+LOG_OTA_TYPES.forEach(t => {
+  logRefRows[t] = logMultiRefSection.querySelector(`.log-ref-row[data-type="${t}"]`);
+});
+// Active OTA types — multi-toggle. DX is mutually exclusive with these
+// (DX-only contacts have no OTA ref). For multi-type spots (POTA + SOTA),
+// multiple types are active simultaneously and SIG/SIG_INFO is derived
+// from priority order (POTA > SOTA > WWFF > LLOTA) per Casey decision #1.
+let logActiveTypes = new Set();
+let logDxActive = false;
+// Legacy compat: code that reads logSelectedType gets the priority-derived
+// primary type. Same shape as before, just computed instead of stored.
+function getLogPrimaryType() {
+  if (logDxActive) return 'dx';
+  for (const t of LOG_OTA_TYPES) if (logActiveTypes.has(t)) return t;
+  return '';
+}
+let logSelectedType = ''; // kept for code that reads it; updated in selectLogType
 const logComment = document.getElementById('log-comment');
 const logSaveBtn = document.getElementById('log-save');
 const logCancelBtn = document.getElementById('log-cancel');
@@ -958,6 +1253,24 @@ async function loadPrefs() {
     const verLabel = document.getElementById('settings-version-label');
     if (verLabel) verLabel.textContent = 'v' + settings.appVersion;
   }
+  // Meter-box visibility is mirrored to settings.json so it survives
+  // localStorage resets across app updates. Reconcile here at startup —
+  // settings.json wins when present (durable on disk in userData), so a
+  // user who unchecked Show S-Meter / SWR doesn't see it pop back on
+  // first open after an installer update. Without this, the var is
+  // already set to its localStorage default before settings.json was
+  // even read. (bjh report on v1.5.7 — earlier 5230570 fix only
+  // reconciled inside openSettingsDialog, which the user never opened.)
+  if (typeof settings.showMeterBox === 'boolean') {
+    meterBoxVisible = settings.showMeterBox;
+    try { localStorage.setItem('meterBoxVisible', meterBoxVisible); } catch {}
+    if (typeof meterBox !== 'undefined' && meterBox) {
+      meterBox.classList.toggle('hidden', !meterBoxVisible);
+    }
+    if (typeof quickShowMeter !== 'undefined' && quickShowMeter) {
+      quickShowMeter.checked = meterBoxVisible;
+    }
+  }
   applyTheme(settings.lightMode === true);
   applyColorblindMode(settings.colorblindMode === true);
   applyWcagMode(settings.wcagMode === true);
@@ -969,12 +1282,14 @@ async function loadPrefs() {
   enableSota = settings.enableSota === true;  // default false
   enableWwff = settings.enableWwff === true;  // default false
   enableLlota = settings.enableLlota === true; // default false
+  enableTiles = settings.enableTiles !== false; // default true (Tiles is fresh — show new users)
   enableDxcc = settings.enableDxcc === true;  // default false
   enableCluster = settings.enableCluster === true; // default false
   enableCwSpots = settings.enableCwSpots === true; // default false
   showDxBar = settings.showDxBar === true;
   dxCommandPreferredNode = localStorage.getItem('dx-command-node') || '';
   updateDxCommandBar();
+  applyClusterSpotterFilters(settings);
   enableRbn = settings.enableRbn === true; // default false
   enablePskr = settings.enablePskr === true; // default false
   enablePskrMap = settings.enablePskrMap === true; // default false
@@ -1010,13 +1325,23 @@ async function loadPrefs() {
   hideOutOfBand = settings.hideOutOfBand === true;
   hideWorked = settings.hideWorked === true;
   hideWorkedParks = settings.hideWorkedParks === true;
+  hideWorkedCallRef = settings.hideWorkedCallRef === true;
+  prioritizeNewParks = settings.prioritizeNewParks === true;
+  strictAtno = settings.strictAtno === true;
+  // Banner logger scale (W9TEF wanted to make it bigger independent of app)
+  const savedScale = parseFloat(settings.bannerScale);
+  blScale = (isFinite(savedScale) && savedScale >= 0.8 && savedScale <= 3.0) ? savedScale : 1.0;
+  document.documentElement.style.setProperty('--bl-scale', String(blScale));
   respotDefault = settings.respotDefault !== false; // default true
   if (settings.respotTemplate != null) respotTemplate = settings.respotTemplate;
+  if (settings.wwffRespotTemplate != null) wwffRespotTemplate = settings.wwffRespotTemplate;
+  if (settings.llotaRespotTemplate != null) llotaRespotTemplate = settings.llotaRespotTemplate;
   if (settings.dxRespotTemplate != null) dxRespotTemplate = settings.dxRespotTemplate;
   if (settings.quickRespotTemplate != null) quickRespotTemplate = settings.quickRespotTemplate;
   myCallsign = settings.myCallsign || '';
   tuneClick = settings.tuneClick === true;
   enableSplit = settings.enableSplit === true;
+  updateSplitIndicator();
   catLogToggleBtn.classList.toggle('hidden', settings.verboseLog !== true);
   // Resolve active rig name
   const rigs = settings.rigs || [];
@@ -1054,7 +1379,8 @@ async function loadPrefs() {
       // Restore cross-program references
       if (settings.activatorCrossRefs && Array.isArray(settings.activatorCrossRefs)) {
         activatorCrossRefs = settings.activatorCrossRefs;
-        if (crossRefWwff) for (const xr of activatorCrossRefs) { if (xr.program === 'WWFF') crossRefWwff.value = xr.ref; }
+        if (crossRefSota)  for (const xr of activatorCrossRefs) { if (xr.program === 'SOTA')  crossRefSota.value  = xr.ref; }
+        if (crossRefWwff)  for (const xr of activatorCrossRefs) { if (xr.program === 'WWFF')  crossRefWwff.value  = xr.ref; }
         if (crossRefLlota) for (const xr of activatorCrossRefs) { if (xr.program === 'LLOTA') crossRefLlota.value = xr.ref; }
         updateCrossRefToggle();
       }
@@ -1097,6 +1423,8 @@ async function loadPrefs() {
     else { maxAgeMin = parseInt(settings.maxAgeMin, 10) || 5; }
   } catch { maxAgeMin = parseInt(settings.maxAgeMin, 10) || 5; }
   sotaMaxAgeMin = parseInt(settings.sotaMaxAge, 10) || 30;
+  dxcMaxAgeMin = parseInt(settings.dxcMaxAge, 10) || 15;
+  maxDistMi = parseInt(settings.maxDist, 10) || 0;
   updateHeaders();
 
   // Restore view state
@@ -1167,8 +1495,13 @@ function updateRadioSubPanels() {
   const type = getSelectedRadioType();
   flexConfig.classList.toggle('hidden', type !== 'flex');
   tcpcatConfig.classList.toggle('hidden', type !== 'tcpcat');
+  if (k4networkConfig) k4networkConfig.classList.toggle('hidden', type !== 'k4network');
   serialcatConfig.classList.toggle('hidden', type !== 'serialcat');
   icomConfig.classList.toggle('hidden', type !== 'icom');
+  const civTcpConfig = document.getElementById('civ-tcp-config');
+  if (civTcpConfig) civTcpConfig.classList.toggle('hidden', type !== 'civ-tcp');
+  const icomNetworkConfig = document.getElementById('icom-network-config');
+  if (icomNetworkConfig) icomNetworkConfig.classList.toggle('hidden', type !== 'icom-network');
   hamlibConfig.classList.toggle('hidden', type !== 'hamlib');
   rigctldnetConfig.classList.toggle('hidden', type !== 'rigctldnet');
   if (type === 'serialcat' && !serialcatPortsLoaded) {
@@ -1180,6 +1513,24 @@ function updateRadioSubPanels() {
   if (type === 'hamlib' && !hamlibFieldsLoaded) {
     hamlibFieldsLoaded = true;
     populateHamlibFields(null);
+  }
+}
+
+// Flex Direct: reflect live radio connection state in the Flex rig panel.
+function updateFlexStatus() {
+  const el = document.getElementById('flex-status');
+  if (!el) return;
+  if (typeof catConnected !== 'undefined' && catConnected) {
+    let txt = '● Connected';
+    if (typeof radioFreqKhz === 'number' && radioFreqKhz > 0) {
+      txt += ' — ' + (radioFreqKhz / 1000).toFixed(3) + ' MHz';
+      if (typeof radioMode === 'string' && radioMode) txt += ' ' + radioMode;
+    }
+    el.textContent = txt;
+    el.className = 'flex-status connected';
+  } else {
+    el.textContent = '○ Not connected';
+    el.className = 'flex-status';
   }
 }
 
@@ -1199,6 +1550,11 @@ async function populateRadioSection(currentTarget) {
       setTcpcatHost.value = currentTarget.host || '127.0.0.1';
       setTcpcatPort.value = currentTarget.port || 5002;
     }
+  } else if (currentTarget.type === 'k4-network') {
+    setRadioType('k4network');
+    setK4networkHost.value = currentTarget.host || '';
+    setK4networkPort.value = currentTarget.port || 9205;
+    setK4networkPassword.value = currentTarget.password || '';
   } else if (currentTarget.type === 'serial') {
     setRadioType('serialcat');
     serialcatPortsLoaded = true;
@@ -1207,6 +1563,27 @@ async function populateRadioSection(currentTarget) {
     setRadioType('icom');
     icomPortsLoaded = true;
     await loadIcomPorts(currentTarget);
+  } else if (currentTarget.type === 'civ-tcp') {
+    setRadioType('civ-tcp');
+    document.getElementById('set-civ-tcp-host').value = currentTarget.host || '127.0.0.1';
+    document.getElementById('set-civ-tcp-port').value = currentTarget.port || 50001;
+    const modelSelect = document.getElementById('set-civ-tcp-model');
+    if (modelSelect && currentTarget.civAddress != null) {
+      const hex = '0x' + currentTarget.civAddress.toString(16).toUpperCase();
+      modelSelect.value = hex;
+    }
+  } else if (currentTarget.type === 'icom-network') {
+    setRadioType('icom-network');
+    document.getElementById('set-icom-network-host').value = currentTarget.host || '';
+    document.getElementById('set-icom-network-control-port').value = currentTarget.controlPort || currentTarget.port || 50001;
+    document.getElementById('set-icom-network-civ-port').value = currentTarget.civPort || '';
+    document.getElementById('set-icom-network-username').value = currentTarget.username || '';
+    document.getElementById('set-icom-network-password').value = currentTarget.password || '';
+    const inModelSelect = document.getElementById('set-icom-network-model');
+    if (inModelSelect && currentTarget.civAddress != null) {
+      const hex = '0x' + currentTarget.civAddress.toString(16).toUpperCase();
+      inModelSelect.value = hex;
+    }
   } else if (currentTarget.type === 'rigctld') {
     setRadioType('hamlib');
     hamlibFieldsLoaded = true;
@@ -1277,6 +1654,32 @@ async function populateHamlibFields(savedTarget) {
 
   // Restore rigctld port
   setRigctldPort.value = (savedTarget && savedTarget.rigctldPort) || 4532;
+
+  // Populate PTT-port dropdown with the same serial-port list, plus restore
+  // any saved value. If the saved port isn't enumerated (radio unplugged),
+  // fall back to the manual text field so users don't lose their setting.
+  if (setRigPttPort) {
+    setRigPttPort.innerHTML = '<option value="">-- none (PTT via CAT) --</option>';
+    // Reuse the port list already fetched above for the CAT serial dropdown.
+    for (const p of ports) {
+      const opt = document.createElement('option');
+      opt.value = p.path;
+      opt.textContent = `${p.path} — ${p.friendlyName}`;
+      if (savedTarget && savedTarget.pttPort === p.path) opt.selected = true;
+      setRigPttPort.appendChild(opt);
+    }
+    const savedPtt = savedTarget && savedTarget.pttPort;
+    if (savedPtt && !detectedPaths.has(savedPtt) && setRigPttPortManual) {
+      setRigPttPortManual.value = savedPtt;
+    } else if (setRigPttPortManual) {
+      setRigPttPortManual.value = '';
+    }
+    // Restore PTT pin (DTR or RTS). Default DTR if nothing saved.
+    if (setRigPttType) {
+      const t = (savedTarget && savedTarget.pttType) || 'DTR';
+      setRigPttType.value = (t.toUpperCase() === 'RTS') ? 'RTS' : 'DTR';
+    }
+  }
 }
 
 let icomPortsLoaded = false;
@@ -1382,6 +1785,17 @@ if (rigModelSelect) rigModelSelect.addEventListener('change', () => {
   if (!setRigName.value.trim()) setRigName.value = modelName;
 });
 
+// Linux /dev/serial/by-id/ paths are 80+ chars and overwhelm the rig-list row.
+// Strip the long prefix and truncate the middle so the path stays recognizable
+// (keeps the vendor/model + interface suffix the user actually typed).
+function shortSerialPath(path) {
+  if (!path) return '?';
+  let p = path;
+  if (p.startsWith('/dev/serial/by-id/')) p = p.slice(18);
+  if (p.length > 32) p = p.slice(0, 14) + '…' + p.slice(-14);
+  return p;
+}
+
 function describeRigTarget(target) {
   if (!target) return 'Not configured';
   if (target.type === 'tcp') {
@@ -1394,10 +1808,10 @@ function describeRigTarget(target) {
     return `TCP ${host}:${port}`;
   }
   if (target.type === 'serial') {
-    return `Serial CAT on ${target.path || '?'} @ ${target.baudRate || 9600}`;
+    return `Serial CAT on ${shortSerialPath(target.path)} @ ${target.baudRate || 9600}`;
   }
   if (target.type === 'icom') {
-    return `${target.civModel || 'Icom'} CI-V on ${target.path || '?'} @ ${target.baudRate || 115200}`;
+    return `${target.civModel || 'Icom'} CI-V on ${shortSerialPath(target.path)} @ ${target.baudRate || 115200}`;
   }
   if (target.type === 'rigctld') {
     const comPort = target.serialPort || '?';
@@ -1475,10 +1889,18 @@ function renderRigList(rigs, activeRigId) {
       deleteRig(rig.id);
     });
 
+    // Wrap the action buttons so they can be pinned to the right edge of the
+    // rig-item, independent of how wide the name/description ends up. Long
+    // Mac/Linux serial paths used to push these buttons off-screen where
+    // settings-dialog's overflow-x: hidden made them unclickable.
+    const actions = document.createElement('div');
+    actions.className = 'rig-item-actions';
+    actions.appendChild(editBtn);
+    actions.appendChild(deleteBtn);
+
     item.appendChild(radio);
     item.appendChild(info);
-    item.appendChild(editBtn);
-    item.appendChild(deleteBtn);
+    item.appendChild(actions);
 
     item.addEventListener('click', () => {
       radio.checked = true;
@@ -1496,6 +1918,13 @@ function buildCatTargetFromForm() {
     return { type: 'tcp', host: '127.0.0.1', port: parseInt(setFlexSlice.value, 10) };
   } else if (radioType === 'tcpcat') {
     return { type: 'tcp', host: setTcpcatHost.value.trim() || '127.0.0.1', port: parseInt(setTcpcatPort.value, 10) || 5002 };
+  } else if (radioType === 'k4network') {
+    return {
+      type: 'k4-network',
+      host: setK4networkHost.value.trim() || '127.0.0.1',
+      port: parseInt(setK4networkPort.value, 10) || 9205,
+      password: setK4networkPassword.value || '',
+    };
   } else if (radioType === 'serialcat') {
     return {
       type: 'serial',
@@ -1512,7 +1941,36 @@ function buildCatTargetFromForm() {
       civAddress: parseInt(modelSelect.value, 16),
       civModel: modelSelect.options[modelSelect.selectedIndex].text,
     };
+  } else if (radioType === 'civ-tcp') {
+    const modelSelect = document.getElementById('set-civ-tcp-model');
+    return {
+      type: 'civ-tcp',
+      host: (document.getElementById('set-civ-tcp-host').value || '').trim() || '127.0.0.1',
+      port: parseInt(document.getElementById('set-civ-tcp-port').value, 10) || 50001,
+      civAddr: parseInt(modelSelect.value, 16),
+      civAddress: parseInt(modelSelect.value, 16),
+      civModel: modelSelect.options[modelSelect.selectedIndex].text,
+    };
+  } else if (radioType === 'icom-network') {
+    const inModelSelect = document.getElementById('set-icom-network-model');
+    const civPortVal = parseInt(document.getElementById('set-icom-network-civ-port').value, 10);
+    return {
+      type: 'icom-network',
+      host: (document.getElementById('set-icom-network-host').value || '').trim(),
+      controlPort: parseInt(document.getElementById('set-icom-network-control-port').value, 10) || 50001,
+      civPort: Number.isFinite(civPortVal) && civPortVal > 0 ? civPortVal : null,
+      username: document.getElementById('set-icom-network-username').value || '',
+      password: document.getElementById('set-icom-network-password').value || '',
+      civAddr: parseInt(inModelSelect.value, 16),
+      civAddress: parseInt(inModelSelect.value, 16),
+      civModel: inModelSelect.options[inModelSelect.selectedIndex].text,
+    };
   } else if (radioType === 'hamlib') {
+    // PTT Port: dropdown selection wins, fall back to manual text. Empty
+    // string means "no separate PTT port — let rigctld PTT via CAT".
+    const pttManual = (setRigPttPortManual && setRigPttPortManual.value || '').trim();
+    const pttPort = pttManual || (setRigPttPort && setRigPttPort.value) || '';
+    const pttType = (setRigPttType && setRigPttType.value) || 'DTR';
     return {
       type: 'rigctld',
       rigId: parseInt(setRigModel.value, 10),
@@ -1520,6 +1978,8 @@ function buildCatTargetFromForm() {
       baudRate: parseInt(setRigBaud.value, 10) || 9600,
       dtrOff: setRigDtrOff.checked,
       rigctldPort: parseInt(setRigctldPort.value, 10) || 4532,
+      pttPort: pttPort || undefined,
+      pttType: pttPort ? pttType : undefined,
     };
   } else if (radioType === 'rigctldnet') {
     return {
@@ -1553,12 +2013,21 @@ async function openRigEditor(mode, rigId) {
       if (setRadioNr) setRadioNr.value = String(rig.radioNr || 1);
       const flexApiHostEl = document.getElementById('set-flex-api-host');
       if (flexApiHostEl) flexApiHostEl.value = rig.flexApiHost || '';
+      // External ATU (LDG / MFJ) — RF-sensing auto-tuner config
+      const extAtuEl = document.getElementById('set-external-atu');
+      const extAtuWattsEl = document.getElementById('set-external-atu-watts');
+      const extAtuSecsEl = document.getElementById('set-external-atu-seconds');
+      if (extAtuEl) extAtuEl.value = rig.externalAtu || '';
+      if (extAtuWattsEl) extAtuWattsEl.value = rig.externalAtuWatts || 10;
+      if (extAtuSecsEl) extAtuSecsEl.value = rig.externalAtuSeconds || 4;
     }
   } else {
     rigEditorTitle.textContent = 'Add Rig';
     setRigName.value = '';
     if (rigModelSelect) rigModelSelect.value = '';
     if (setRadioNr) setRadioNr.value = '1';
+    const fh = document.getElementById('set-flex-api-host');
+    if (fh) fh.value = '';
     setRadioType('flex');
     updateRadioSubPanels();
     await populateRigAudioDevices('', '');
@@ -1566,6 +2035,7 @@ async function openRigEditor(mode, rigId) {
 
   rigEditor.classList.remove('hidden');
   rigAddBtn.classList.add('hidden');
+  updateFlexStatus();
   setRigName.focus();
 }
 
@@ -1593,10 +2063,56 @@ rigAddBtn.addEventListener('click', () => openRigEditor('add'));
 
 rigCancelBtn.addEventListener('click', () => closeRigEditor());
 
+// FlexRadio discovery — listen for the radio's UDP broadcast, fill in the IP.
+const flexDiscoverBtn = document.getElementById('flex-discover-btn');
+if (flexDiscoverBtn) {
+  flexDiscoverBtn.addEventListener('click', async () => {
+    const resultEl = document.getElementById('flex-discover-result');
+    const ipEl = document.getElementById('set-flex-api-host');
+    flexDiscoverBtn.disabled = true;
+    flexDiscoverBtn.textContent = 'Scanning…';
+    if (resultEl) resultEl.textContent = '';
+    try {
+      const radios = await window.api.discoverFlex();
+      if (!radios || radios.length === 0) {
+        if (resultEl) resultEl.textContent = 'No FlexRadio found — check the radio is powered on and on this network.';
+      } else {
+        const r = radios[0];
+        if (ipEl) ipEl.value = r.ip;
+        let msg = `Found ${r.model}${r.nickname ? ' "' + r.nickname + '"' : ''} at ${r.ip}`;
+        if (radios.length > 1) msg += ` — ${radios.length} radios seen, IP set to the first.`;
+        if (resultEl) resultEl.textContent = msg;
+      }
+    } catch (e) {
+      if (resultEl) resultEl.textContent = 'Discovery failed: ' + (e && e.message ? e.message : e);
+    } finally {
+      flexDiscoverBtn.disabled = false;
+      flexDiscoverBtn.textContent = 'Discover radio';
+    }
+  });
+}
+
 rigSaveBtn.addEventListener('click', async () => {
   const name = setRigName.value.trim() || 'Unnamed Rig';
   const catTarget = buildCatTargetFromForm();
   const model = rigModelSelect ? rigModelSelect.value || null : null;
+
+  // Same-port CAT+PTT is correct for single-port adapters (DigiRig
+  // Mobile etc.) and incorrect for full-size DigiRig (two virtual
+  // COM ports, one of which carries the PTT line). We can't tell
+  // which shape the user has — just confirm before save. (N4RDX:
+  // initial guard refused same-port outright, which broke single-
+  // port adapters; reverted to a soft confirm.)
+  if (catTarget && catTarget.type === 'rigctld' && catTarget.pttPort &&
+      String(catTarget.pttPort).toLowerCase() === String(catTarget.serialPort || '').toLowerCase()) {
+    const ok = confirm(
+      'PTT Port (' + catTarget.pttPort + ') is the same as your CAT serial port.\n\n' +
+      'This is CORRECT for single-port adapters like DigiRig Mobile (one COM port carries CI-V + DTR/RTS PTT).\n\n' +
+      'This is WRONG for full-size DigiRig and similar two-port adapters — those have a SECOND COM port for PTT, you should pick that one instead.\n\n' +
+      'Save with same port?'
+    );
+    if (!ok) return;
+  }
 
   const rigAudioIn = rigRemoteAudioInput.value || '';
   const rigAudioOut = rigRemoteAudioOutput.value || '';
@@ -1604,6 +2120,12 @@ rigSaveBtn.addEventListener('click', async () => {
   const rigRadioNr = setRadioNr ? parseInt(setRadioNr.value, 10) || 1 : 1;
   const flexApiHostEl = document.getElementById('set-flex-api-host');
   const rigFlexApiHost = flexApiHostEl ? flexApiHostEl.value.trim() : '';
+  const extAtuEl = document.getElementById('set-external-atu');
+  const extAtuWattsEl = document.getElementById('set-external-atu-watts');
+  const extAtuSecsEl = document.getElementById('set-external-atu-seconds');
+  const rigExternalAtu = extAtuEl ? extAtuEl.value : '';
+  const rigExternalAtuWatts = extAtuWattsEl ? Math.max(5, Math.min(25, parseInt(extAtuWattsEl.value, 10) || 10)) : 10;
+  const rigExternalAtuSeconds = extAtuSecsEl ? Math.max(1, Math.min(15, parseFloat(extAtuSecsEl.value) || 4)) : 4;
 
   if (rigEditorMode === 'edit' && editingRigId) {
     const rig = currentRigs.find(r => r.id === editingRigId);
@@ -1616,6 +2138,9 @@ rigSaveBtn.addEventListener('click', async () => {
       rig.cwKeyPort = rigCwKeyPortVal;
       rig.radioNr = rigRadioNr;
       rig.flexApiHost = rigFlexApiHost;
+      rig.externalAtu = rigExternalAtu;
+      rig.externalAtuWatts = rigExternalAtuWatts;
+      rig.externalAtuSeconds = rigExternalAtuSeconds;
     }
   } else {
     const newRig = {
@@ -1628,6 +2153,9 @@ rigSaveBtn.addEventListener('click', async () => {
       cwKeyPort: rigCwKeyPortVal,
       radioNr: rigRadioNr,
       flexApiHost: rigFlexApiHost,
+      externalAtu: rigExternalAtu,
+      externalAtuWatts: rigExternalAtuWatts,
+      externalAtuSeconds: rigExternalAtuSeconds,
     };
     currentRigs.push(newRig);
   }
@@ -1637,6 +2165,12 @@ rigSaveBtn.addEventListener('click', async () => {
 });
 
 // --- Multi-select dropdowns ---
+// K3SBP 2026-05-14: removed the "Digital (all)" group preset from the mode
+// filter — replaced by the single combined "FT8/4/2" entry (value="FT")
+// which covers the most common digital-mode bucket. RTTY/PSK31/JS8 remain
+// as individual entries and the iOS app's DIGITAL_MODE_GROUP preset is
+// separately maintained on that side.
+
 function initMultiDropdown(container, label, onChange) {
   const btn = container.querySelector('.multi-dropdown-btn');
   const menu = container.querySelector('.multi-dropdown-menu');
@@ -1692,7 +2226,7 @@ function initMultiDropdown(container, label, onChange) {
         allCb.checked = false;
         itemCbs.forEach((c) => { c.checked = false; });
       } else {
-        // Unchecking Radio with nothing else → fall back to All
+        // Unchecking Radio with nothing else -> fall back to All
         allCb.checked = true;
       }
     } else {
@@ -1728,7 +2262,7 @@ function getDropdownValues(container) {
       return mode ? new Set([mode]) : null;
     }
   }
-  const checked = [...container.querySelectorAll('input:not([value="all"]):not([value="radio"]):checked')];
+  const checked = [...container.querySelectorAll('input:not([value="all"]):not([value="radio"]):not([value^="preset:"]):checked')];
   if (checked.length === 0) return null;
   return new Set(checked.map((cb) => cb.value));
 }
@@ -1866,7 +2400,12 @@ function updateWsjtxStatusVisibility() {
 }
 
 function updateSettingsConnBar() {
-  const anyVisible = enableCluster || enableRbn || enablePskr || enablePskrMap || enableRemote;
+  // RBN and PSKReporter Map auto-run whenever myCallsign is set (they push
+  // data to the Propagation popout regardless of the legacy enable* flags),
+  // so their chips reflect actual connection state — visible whenever a
+  // callsign is configured. K3SBP 2026-05-04.
+  const propRunning = !!myCallsign;
+  const anyVisible = enableCluster || propRunning || enablePskr || enableRemote;
   connBar.classList.toggle('hidden', !anyVisible);
   connCluster.classList.toggle('hidden', !enableCluster);
   connCluster.classList.toggle('connected', clusterConnected);
@@ -1876,11 +2415,11 @@ function updateSettingsConnBar() {
   } else {
     connCluster.title = '';
   }
-  connRbn.classList.toggle('hidden', !enableRbn);
+  connRbn.classList.toggle('hidden', !propRunning);
   connRbn.classList.toggle('connected', rbnConnected);
   connPskr.classList.toggle('hidden', !enablePskr);
   connPskr.classList.toggle('connected', pskrConnected);
-  connPskrMap.classList.toggle('hidden', !enablePskrMap);
+  connPskrMap.classList.toggle('hidden', !propRunning);
   connPskrMap.classList.toggle('connected', pskrMapConnected);
   connRemote.classList.toggle('hidden', !enableRemote);
   connRemote.classList.toggle('connected', remoteConnected);
@@ -1932,9 +2471,13 @@ const blNotes = document.getElementById('bl-notes');
 const blRespot = document.getElementById('bl-respot');
 const blRespotLabel = document.getElementById('bl-respot-label');
 const blLogBtn = document.getElementById('bl-log-btn');
+const blResizeHandle = document.getElementById('bl-resize-handle');
+let blScale = 1.0; // banner size scale (1.0 = default, persisted across sessions)
 let blFreqEdited = false;  // user manually edited freq — don't auto-fill
 let blModeEdited = false;  // user manually edited mode — don't auto-fill
 let blTimeEdited = false;  // user manually edited time — don't auto-fill
+let blRstSentEdited = false; // user manually edited RST Sent — don't clobber with default
+let blRstRcvdEdited = false; // user manually edited RST Rcvd — don't clobber with default
 let blClockTimer = null;
 let blLookupTimer = null;
 
@@ -1974,12 +2517,16 @@ function updateBlModeFromRadio() {
   if (mapped !== prev) updateBlRstDefaults(mapped);
 }
 
-/** Set RST defaults: 59 for phone, 599 for CW/digital */
+/** Set RST defaults: 59 for phone, 599 for CW/digital. Skips any field the
+ *  user has already typed into — fixes RaptorOO report where Sent/Rcvd
+ *  values appeared to "instantly revert to 59" because a stray mode-change
+ *  event (e.g. brief CAT poll flip through an unmapped mode like DIGU that
+ *  falls back to SSB) triggered this reset while the user was mid-typing. */
 function updateBlRstDefaults(mode) {
   const isPhone = mode === 'SSB' || mode === 'USB' || mode === 'LSB' || mode === 'FM' || mode === 'AM';
   const def = isPhone ? '59' : '599';
-  blRstSent.value = def;
-  blRstRcvd.value = def;
+  if (!blRstSentEdited) blRstSent.value = def;
+  if (!blRstRcvdEdited) blRstRcvd.value = def;
 }
 
 function updateBlRespotVisibility() {
@@ -2000,32 +2547,100 @@ blType.addEventListener('change', () => {
   updateBlRespotVisibility();
 });
 
+// Banner resize: drag the top-edge handle up to enlarge / down to shrink.
+// 1px of vertical drag = 0.01 change in scale. Scale clamped 0.8x-3.0x.
+// Persists to settings.bannerScale on mouseup.
+(function setupBannerResize() {
+  if (!blResizeHandle) return;
+  let startY = 0;
+  let startScale = 1.0;
+  let dragging = false;
+  function onMove(e) {
+    if (!dragging) return;
+    const delta = startY - e.clientY; // up is positive
+    const newScale = Math.max(0.8, Math.min(3.0, startScale + delta * 0.01));
+    blScale = newScale;
+    document.documentElement.style.setProperty('--bl-scale', String(newScale));
+  }
+  function onUp() {
+    if (!dragging) return;
+    dragging = false;
+    blResizeHandle.classList.remove('dragging');
+    document.removeEventListener('mousemove', onMove);
+    document.removeEventListener('mouseup', onUp);
+    window.api.saveSettings({ bannerScale: blScale });
+  }
+  blResizeHandle.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    dragging = true;
+    startY = e.clientY;
+    startScale = blScale;
+    blResizeHandle.classList.add('dragging');
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  });
+})();
+
 // User-edit flags: reset after each QSO save
 blFreq.addEventListener('input', () => { blFreqEdited = true; });
 blMode.addEventListener('change', () => {
   blModeEdited = true;
+  // User is actively picking a mode — that's an explicit intent, so allow the
+  // RST default to refresh even if they'd typed a value earlier.
+  blRstSentEdited = false;
+  blRstRcvdEdited = false;
   updateBlRstDefaults(blMode.value);
 });
 blTime.addEventListener('input', () => { blTimeEdited = true; });
+blRstSent.addEventListener('input', () => { blRstSentEdited = true; });
+blRstRcvd.addEventListener('input', () => { blRstRcvdEdited = true; });
 
 // QRZ lookup on callsign input (debounced)
+// DUPE chip — reflects whether the call+band+mode the user is currently
+// typing into the banner is already in this activation's contact list for
+// today UTC. Updates on every input, freq, or mode change.
+const blDupeChip = document.getElementById('bl-dupe');
+function updateBlDupeChip() {
+  if (!blDupeChip) return;
+  const cs = blCallsign.value.trim();
+  if (cs.length < 3) { blDupeChip.classList.add('hidden'); return; }
+  const freqKhz = parseFloat(blFreq.value) * 1000;
+  const dupe = isActivatorDupe(cs, freqKhz, blMode.value);
+  if (dupe) {
+    const ts = dupe.timestamp ? new Date(dupe.timestamp) : null;
+    const hhmm = ts ? `${String(ts.getUTCHours()).padStart(2, '0')}:${String(ts.getUTCMinutes()).padStart(2, '0')}` : '';
+    const fMHz = dupe.frequency ? (parseFloat(dupe.frequency) / 1000).toFixed(3) : '';
+    const detail = [hhmm && `${hhmm} UTC`, fMHz && `${fMHz} MHz`, dupe.mode].filter(Boolean).join(' · ');
+    blDupeChip.title = detail ? `Already worked: ${detail}` : 'Already worked this activation today';
+    blDupeChip.classList.remove('hidden');
+  } else {
+    blDupeChip.classList.add('hidden');
+    blDupeChip.title = '';
+  }
+}
+
 blCallsign.addEventListener('input', () => {
   blCallsign.value = blCallsign.value.toUpperCase();
+  updateBlDupeChip();
   clearTimeout(blLookupTimer);
   const cs = blCallsign.value.trim();
   if (cs.length < 3) { blName.value = ''; return; }
   blLookupTimer = setTimeout(async () => {
     const cached = qrzData.get(cs.split('/')[0]);
-    if (cached) { blName.value = qrzDisplayName(cached); return; }
+    if (cached) { blName.value = qrzNameAndLocation(cached); return; }
     try {
       const result = await window.api.qrzLookup(cs);
       if (result && blCallsign.value.trim().toUpperCase() === cs) {
         qrzData.set(cs.split('/')[0], result);
-        blName.value = qrzDisplayName(result);
+        blName.value = qrzNameAndLocation(result);
       }
     } catch {}
   }, 400);
 });
+// Re-check on freq / mode change too — a band-switch can drop a dupe and
+// vice versa, and the user expects the chip to track those edits live.
+blFreq.addEventListener('input', updateBlDupeChip);
+blMode.addEventListener('change', updateBlDupeChip);
 
 // Save QSO from banner logger
 async function saveBannerQso() {
@@ -2063,11 +2678,11 @@ async function saveBannerQso() {
   const addlRefs = allRefs.slice(1);
 
   // Build sig/sigInfo/ref fields based on type
-  let sig = '', sigInfo = '', potaRef = '', sotaRef = '', wwffRef = '';
+  let sig = '', sigInfo = '', potaRef = '', sotaRef = '', wwffRef = '', llotaRef = '';
   if (type === 'pota' && primaryRef) { sig = 'POTA'; potaRef = primaryRef; sigInfo = primaryRef; }
   else if (type === 'sota' && primaryRef) { sig = 'SOTA'; sotaRef = primaryRef; sigInfo = primaryRef; }
   else if (type === 'wwff' && primaryRef) { sig = 'WWFF'; wwffRef = primaryRef; sigInfo = primaryRef; }
-  else if (type === 'llota' && primaryRef) { sig = 'LLOTA'; sigInfo = primaryRef; }
+  else if (type === 'llota' && primaryRef) { sig = 'LLOTA'; llotaRef = primaryRef; sigInfo = primaryRef; }
   const notes = blNotes.value.trim();
   const commentBase = [notes, sigInfo ? `[${sig} ${sigInfo}]` : ''].filter(Boolean).join(' ');
 
@@ -2077,7 +2692,8 @@ async function saveBannerQso() {
   const opFirstname = (opQrz && (cleanQrzName(opQrz.nickname) || cleanQrzName(opQrz.fname))) || 'OM';
   let respotCommentText = '';
   if (wantsRespot) {
-    const tmpl = (type === '' && clusterConnected) ? dxRespotTemplate : respotTemplate;
+    const tmplNetwork = (type === '' && clusterConnected) ? 'dxc' : (type === 'wwff' ? 'wwff' : type === 'llota' ? 'llota' : 'pota');
+    const tmpl = respotTemplateFor(tmplNetwork);
     respotCommentText = tmpl.replace(/\{rst\}/gi, rstSent).replace(/\{QTH\}/gi, grid).replace(/\{mycallsign\}/gi, myCallsign).replace(/\{op_firstname\}/gi, opFirstname);
   }
 
@@ -2116,14 +2732,21 @@ async function saveBannerQso() {
         potaRef,
         sotaRef,
         wwffRef,
+        llotaRef,
         name: qrzInfo ? [cleanQrzName(qrzInfo.nickname) || cleanQrzName(qrzInfo.fname), cleanQrzName(qrzInfo.name)].filter(Boolean).join(' ') : '',
         state: parkLocState || (!sig && qrzInfo ? (qrzInfo.state || '') : ''),
         county: !parkLocState && !sig && qrzInfo && qrzInfo.state && qrzInfo.county ? `${qrzInfo.state},${qrzInfo.county}` : '',
         gridsquare: parkLocGrid || (qrzInfo ? (qrzInfo.grid || '') : ''),
         country: qrzInfo ? (qrzInfo.country || '') : '',
         comment: commentBase,
-        // Include activation context if activator mode is running
-        ...(appMode === 'activator' && activationActive && activatorParkRefs.length > 0
+        // Include activation context whenever an activation is running, even
+        // if the user has switched the UI to Hunter mode to use the banner
+        // logger. Dean N7VBN / Bob N7FQT report: "when I start an activation
+        // then hunt a P2P, my park info is dropped from the log." Gate only
+        // on activationActive — appMode is a UI-view choice, not a log
+        // semantic. The activation ends with endActivation(), which clears
+        // the flag and stops the auto-inject.
+        ...(activationActive && activatorParkRefs.length > 0
           ? { mySig: 'POTA', mySigInfo: activatorParkRefs[0].ref }
           : {}),
         // Only respot on the first callsign
@@ -2146,7 +2769,9 @@ async function saveBannerQso() {
           ...qsoData,
           sigInfo: addlRef,
           potaRef: sig === 'POTA' ? addlRef : qsoData.potaRef,
+          sotaRef: sig === 'SOTA' ? addlRef : qsoData.sotaRef,
           wwffRef: sig === 'WWFF' ? addlRef : qsoData.wwffRef,
+          llotaRef: sig === 'LLOTA' ? addlRef : qsoData.llotaRef,
           comment: addlComment,
           respot: false, wwffRespot: false, llotaRespot: false, dxcRespot: false, respotComment: '',
         };
@@ -2165,12 +2790,18 @@ async function saveBannerQso() {
       blFreqEdited = false;
       blModeEdited = false;
       blTimeEdited = false;
+      // Clear RST edit flags so the next QSO gets fresh defaults from the current mode.
+      blRstSentEdited = false;
+      blRstRcvdEdited = false;
       updateBlFreqFromRadio();
       updateBlModeFromRadio();
       updateBlClock();
+      // Re-apply RST defaults now that the per-QSO edit flags are cleared.
+      updateBlRstDefaults(blMode.value);
       blCallsign.focus();
-      // If in activator mode, add to activation log so it shows immediately
-      if (appMode === 'activator' && activationActive && activatorParkRefs.length > 0) {
+      // If an activation is running (even from hunter-mode banner), append
+      // to the activator contacts list so totals/UI reflect the contact.
+      if (activationActive && activatorParkRefs.length > 0) {
         const contact = {
           callsign,
           frequency: String(freqKhz),
@@ -2183,6 +2814,14 @@ async function saveBannerQso() {
         activatorContacts.push(contact);
         renderActivatorLog();
         updateActivatorCounter();
+        // Refresh the VFO popout's op-card so its DUPE chip catches the
+        // contact we just logged — if the user is still sitting on the
+        // same spot, the op-card needs to flip from "no dupe" to "DUPE".
+        if (lastTunedSpot) notifyVfoTunedSpot(lastTunedSpot);
+        // And re-evaluate the banner DUPE chip itself for the same reason
+        // (next call entered will pick this up via its own input handler,
+        // but if the user re-enters a recent call, the chip should react).
+        updateBlDupeChip();
         window.api.qrzLookup(callsign).then(info => {
           if (info) {
             contact.name = qrzDisplayName(info);
@@ -2205,7 +2844,7 @@ async function saveBannerQso() {
 
 blLogBtn.addEventListener('click', saveBannerQso);
 
-// Enter key flow: callsign → RST Sent → RST Rcvd → save
+// Enter key flow: callsign -> RST Sent -> RST Rcvd -> save
 blCallsign.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') { e.preventDefault(); blRstSent.focus(); blRstSent.select(); }
 });
@@ -2307,12 +2946,28 @@ function restoreFilters() {
       modeFilterEl.querySelectorAll('input:not([value="all"]):not([value="radio"])').forEach((cb) => { cb.checked = false; });
     } else if (data.modes) {
       const modeSet = new Set(data.modes);
+      // Migration: legacy saved state may have individual FT8/FT4/FT2 entries
+      // — those checkboxes no longer exist (replaced by the combined FT8/4/2
+      // meta-mode at value="FT"). K3SBP 2026-05-14. Without this migration a
+      // user who'd saved "FT8 only" would land on "All" after upgrading
+      // because none of their saved mode values match any checkbox.
+      if (modeSet.has('FT8') || modeSet.has('FT4') || modeSet.has('FT2')) {
+        modeSet.delete('FT8');
+        modeSet.delete('FT4');
+        modeSet.delete('FT2');
+        modeSet.add('FT');
+      }
+      modeSet.delete('unknown'); // unknown checkbox also removed
       modeFilterEl.querySelector('input[value="all"]').checked = false;
       const radioCb = modeFilterEl.querySelector('input[value="radio"]');
       if (radioCb) radioCb.checked = false;
       modeFilterEl.querySelectorAll('input:not([value="all"]):not([value="radio"])').forEach((cb) => {
         cb.checked = modeSet.has(cb.value);
       });
+      // If migration left nothing checked, fall back to "All".
+      if (![...modeFilterEl.querySelectorAll('input:not([value="all"]):not([value="radio"]):checked')].length) {
+        modeFilterEl.querySelector('input[value="all"]').checked = true;
+      }
     } else {
       modeFilterEl.querySelector('input[value="all"]').checked = true;
       modeFilterEl.querySelectorAll('input:not([value="all"])').forEach((cb) => { cb.checked = false; });
@@ -2451,6 +3106,26 @@ document.getElementById('qrz-download-btn').addEventListener('click', async () =
       statusEl.style.color = '#4ecca3';
     } else {
       statusEl.textContent = result.error || 'Download failed';
+      statusEl.style.color = '#e94560';
+    }
+  } catch (err) {
+    statusEl.textContent = 'Error: ' + err.message;
+    statusEl.style.color = '#e94560';
+  }
+});
+
+// QRZ debug dump — captures the raw HTTP response so we can diagnose parser issues
+document.getElementById('qrz-debug-dump-btn').addEventListener('click', async () => {
+  const statusEl = document.getElementById('qrz-download-status');
+  statusEl.textContent = 'Saving raw response...';
+  statusEl.style.color = '';
+  try {
+    const result = await window.api.qrzDebugDump();
+    if (result.ok) {
+      statusEl.textContent = `Saved ${result.bytes} bytes to ${result.path}`;
+      statusEl.style.color = '#4ecca3';
+    } else {
+      statusEl.textContent = result.error || 'Debug dump failed';
       statusEl.style.color = '#e94560';
     }
   } catch (err) {
@@ -2659,7 +3334,10 @@ netCancelBtn.addEventListener('click', () => {
 
 netSaveBtn.addEventListener('click', () => {
   const name = setNetName.value.trim();
-  const freq = parseInt(setNetFreq.value, 10);
+  // parseFloat + round to 1 decimal so users can enter fractional kHz like
+  // 18157.5 without it being truncated to 18157 by parseInt.
+  const freqRaw = parseFloat(setNetFreq.value);
+  const freq = Number.isFinite(freqRaw) ? Math.round(freqRaw * 10) / 10 : NaN;
   if (!name || !freq) { alert('Name and frequency are required.'); return; }
 
   const schedType = document.querySelector('input[name="net-schedule"]:checked').value;
@@ -2887,10 +3565,24 @@ setEnableSplitView.addEventListener('change', () => {
   splitOrientationConfig.classList.toggle('hidden', !setEnableSplitView.checked);
 });
 
-// SmartSDR checkbox toggles config visibility
+// SmartSDR panadapter spots — toggle config visibility + live-save. These
+// controls now live in the Flex rig editor, so they persist on change rather
+// than waiting for the main settings-save.
 setSmartSdrSpots.addEventListener('change', () => {
   smartSdrConfig.classList.toggle('hidden', !setSmartSdrSpots.checked);
+  window.api.saveSettings({ smartSdrSpots: setSmartSdrSpots.checked });
 });
+setSmartSdrMaxAge.addEventListener('change', () => {
+  window.api.saveSettings({ smartSdrMaxAge: parseInt(setSmartSdrMaxAge.value, 10) || 0 });
+});
+setSmartSdrMaxSpots.addEventListener('change', () => {
+  window.api.saveSettings({ smartSdrMaxSpots: parseInt(setSmartSdrMaxSpots.value, 10) || 0 });
+});
+if (setAudioSource) {
+  setAudioSource.addEventListener('change', () => {
+    window.api.saveSettings({ audioSource: setAudioSource.value });
+  });
+}
 
 // TCI checkbox toggles config visibility
 setTciSpots.addEventListener('change', () => {
@@ -2959,6 +3651,195 @@ remoteRegenToken.addEventListener('click', () => {
   crypto.getRandomValues(arr);
   setRemoteToken.value = Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('').toUpperCase();
 });
+
+// --- Mobile-app pairing (Phase 0) ---
+async function echocatRefreshPairedList() {
+  if (!echocatPairedList || !window.api.echocatListPairedDevices) return;
+  let list = [];
+  try { list = await window.api.echocatListPairedDevices(); } catch {}
+  echocatPairedList.innerHTML = '';
+  if (!list || list.length === 0) {
+    const li = document.createElement('li');
+    li.style.color = '#888';
+    li.textContent = 'No devices paired yet.';
+    echocatPairedList.appendChild(li);
+    return;
+  }
+  for (const d of list) {
+    const li = document.createElement('li');
+    li.style.cssText = 'display:flex;align-items:center;gap:8px;margin:3px 0;';
+    const meta = document.createElement('span');
+    const lastSeen = d.lastSeen ? `last seen ${new Date(d.lastSeen).toLocaleString()}` : 'never connected';
+    meta.textContent = `${d.name || '(unnamed)'} — ${d.platform || 'unknown'} — ${lastSeen}`;
+    meta.style.flex = '1';
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.textContent = 'Revoke';
+    revoke.style.cssText = 'padding:2px 8px;font-size:11px;';
+    revoke.addEventListener('click', async () => {
+      if (!confirm(`Revoke "${d.name}"? The device will need to pair again.`)) return;
+      try { await window.api.echocatRevokeDevice(d.id); } catch {}
+      echocatRefreshPairedList();
+    });
+    li.appendChild(meta);
+    li.appendChild(revoke);
+    echocatPairedList.appendChild(li);
+  }
+}
+if (echocatPairBtn) {
+  // Opens a dedicated window with the QR at a comfortable scanning size —
+  // the Settings dialog is too cramped to point a phone at. The popout owns
+  // its own QR generation + TTL countdown.
+  echocatPairBtn.addEventListener('click', () => {
+    window.api.pairPopoutOpen();
+  });
+}
+
+// Restart audio bridge — for RDP-shuffle recovery. Casey hit this
+// repeatedly: shack PC running fine, RDP in from phone, audio paths
+// get scrambled by Windows' device-routing changes, and the only fix
+// was to walk over to the PC and restart apps. Now it's one click,
+// remote-friendly.
+const echocatRestartAudioBtn = document.getElementById('echocat-restart-audio-btn');
+const echocatRestartAudioStatus = document.getElementById('echocat-restart-audio-status');
+if (echocatRestartAudioBtn) {
+  echocatRestartAudioBtn.addEventListener('click', async () => {
+    echocatRestartAudioBtn.disabled = true;
+    const prev = echocatRestartAudioBtn.textContent;
+    echocatRestartAudioBtn.textContent = 'Restarting…';
+    if (echocatRestartAudioStatus) echocatRestartAudioStatus.textContent = '';
+    try {
+      const r = await window.api.echocatRestartAudio();
+      if (echocatRestartAudioStatus) {
+        echocatRestartAudioStatus.textContent = r && r.ok
+          ? (r.note || 'Audio bridge rebuilt. Phone should hear rig audio again within a few seconds.')
+          : ('Restart failed: ' + (r && r.error ? r.error : 'unknown error'));
+      }
+    } catch (err) {
+      if (echocatRestartAudioStatus) echocatRestartAudioStatus.textContent = 'Restart failed: ' + (err.message || err);
+    }
+    echocatRestartAudioBtn.disabled = false;
+    echocatRestartAudioBtn.textContent = prev;
+  });
+}
+if (window.api.onEchocatPairedDevices) {
+  window.api.onEchocatPairedDevices(() => echocatRefreshPairedList());
+}
+echocatRefreshPairedList();
+
+// Tailscale cert status. Setup is automatic (part of the pair-QR
+// flow), so this is informational only. Without a publicly-trusted
+// cert, iOS would reject self-signed at the TLS layer
+// (NSAllowsLocalNetworking neuters NSAllowsArbitraryLoads); the
+// pair-QR handler issues a Tailscale-managed LE cert on first run
+// and caches it.
+const echocatTsStatus = document.getElementById('echocat-ts-status');
+
+// Advanced ECHOCAT controls (in the <details> block). Hidden by
+// default; useful for users with non-Tailscale cert setups, custom
+// reverse proxies, or unusual interface picker outcomes.
+const setEchocatPairHost = document.getElementById('set-echocat-pair-host');
+const setEchocatTlsCertPath = document.getElementById('set-echocat-tls-cert-path');
+const setEchocatTlsKeyPath = document.getElementById('set-echocat-tls-key-path');
+const echocatTlsCertBrowse = document.getElementById('echocat-tls-cert-browse');
+const echocatTlsKeyBrowse = document.getElementById('echocat-tls-key-browse');
+const echocatTsRenewBtn = document.getElementById('echocat-ts-renew-btn');
+const echocatTsRenewStatus = document.getElementById('echocat-ts-renew-status');
+
+if (echocatTlsCertBrowse) {
+  echocatTlsCertBrowse.addEventListener('click', async () => {
+    const p = await window.api.echocatPickFile({
+      title: 'Select TLS certificate file',
+      filters: [{ name: 'Certificates', extensions: ['pem', 'crt', 'cer'] }, { name: 'All files', extensions: ['*'] }],
+    });
+    if (p) setEchocatTlsCertPath.value = p;
+  });
+}
+if (echocatTlsKeyBrowse) {
+  echocatTlsKeyBrowse.addEventListener('click', async () => {
+    const p = await window.api.echocatPickFile({
+      title: 'Select TLS private key file',
+      filters: [{ name: 'Keys', extensions: ['key', 'pem'] }, { name: 'All files', extensions: ['*'] }],
+    });
+    if (p) setEchocatTlsKeyPath.value = p;
+  });
+}
+if (echocatTsRenewBtn) {
+  echocatTsRenewBtn.addEventListener('click', async () => {
+    echocatTsRenewBtn.disabled = true;
+    const prev = echocatTsRenewBtn.textContent;
+    echocatTsRenewBtn.textContent = 'Renewing…';
+    if (echocatTsRenewStatus) echocatTsRenewStatus.textContent = 'Issuing fresh cert via Tailscale (can take up to a minute)…';
+    try {
+      const r = await window.api.echocatIssueTailscaleCert();
+      if (!r.ok) {
+        if (echocatTsRenewStatus) echocatTsRenewStatus.textContent = 'Failed: ' + r.error;
+      } else {
+        if (echocatTsRenewStatus) echocatTsRenewStatus.textContent = 'Done. ECHOCAT restarted with new cert.';
+        await echocatRefreshTailscaleStatus();
+      }
+    } catch (err) {
+      if (echocatTsRenewStatus) echocatTsRenewStatus.textContent = 'Failed: ' + (err.message || err);
+    }
+    echocatTsRenewBtn.disabled = false;
+    echocatTsRenewBtn.textContent = prev;
+  });
+}
+async function echocatRefreshTailscaleStatus() {
+  if (!echocatTsStatus) return;
+  let s;
+  try {
+    s = await window.api.echocatTailscaleStatus();
+  } catch {
+    echocatTsStatus.textContent = 'Tailscale: status check failed.';
+    return;
+  }
+  // Setup checklist visibility: show whenever there's still a step
+  // the user can take (Tailscale missing / signed out / MagicDNS off
+  // / cert not yet issued). Hide once the cert is cached and
+  // pairing is one-click.
+  const setupBlock = document.getElementById('echocat-pair-setup');
+  if (setupBlock) setupBlock.style.display = s.certCached ? 'none' : '';
+  // Each branch points the user at exactly the next thing to fix.
+  // Deep links go straight to the correct admin page so users
+  // don't have to hunt through Tailscale's docs.
+  if (!s.installed) {
+    echocatTsStatus.innerHTML =
+      'Tailscale not detected. <a href="https://tailscale.com/download" target="_blank" style="color:#4fc3f7;">Install Tailscale</a> for iOS app pairing.';
+    return;
+  }
+  if (!s.loggedIn) {
+    echocatTsStatus.innerHTML =
+      'Tailscale is installed but not signed in. Open the Tailscale app and sign in.';
+    return;
+  }
+  if (!s.magicDNS) {
+    echocatTsStatus.innerHTML =
+      'Tailscale connected, but <strong>MagicDNS is off</strong>. Enable it at <a href="https://login.tailscale.com/admin/dns" target="_blank" style="color:#4fc3f7;">admin → DNS</a> (toggle MagicDNS on, then HTTPS Certificates).';
+    return;
+  }
+  if (!s.certCached) {
+    echocatTsStatus.innerHTML =
+      `Tailscale: <code>${s.hostname}</code>. Tap "Open pairing QR" to issue a TLS cert. ` +
+      `If issuance fails, enable HTTPS Certificates at <a href="https://login.tailscale.com/admin/dns" target="_blank" style="color:#4fc3f7;">admin → DNS</a>.`;
+    return;
+  }
+  const expiry = s.certExpiresAt ? s.certExpiresAt.slice(0, 10) : 'unknown';
+  echocatTsStatus.innerHTML =
+    `Tailscale: <code>${s.hostname}</code>. TLS cert ready, valid until ${expiry} (${s.daysLeft} days). ` +
+    `<span style="color:#888;">Auto-renews when fewer than 14 days remain.</span>`;
+}
+echocatRefreshTailscaleStatus();
+// Refresh whenever the user opens the Settings dialog so a state
+// change (just signed in, just enabled MagicDNS) is reflected
+// without a POTACAT restart.
+if (typeof settingsDialog !== 'undefined' && settingsDialog) {
+  const origShow = settingsDialog.showModal.bind(settingsDialog);
+  settingsDialog.showModal = function() {
+    echocatRefreshTailscaleStatus();
+    return origShow();
+  };
+}
 
 // Club Station Mode event handlers
 setClubMode.addEventListener('change', () => {
@@ -3117,18 +3998,84 @@ function renderClubSchedule(data) {
   });
 }
 
-async function populateRigAudioDevices(restoreIn, restoreOut) {
+// Merge ALSA hw:/plughw: devices (Linux only, via the alsa_native addon)
+// into Chromium's enumerateDevices output. Adds an "ALSA hardware" group
+// separator and prefixes the deviceId with "alsa:" so the consumer side
+// (Phase 2 — see lib/alsa.js startCapture wiring) can recognize that
+// these devices need the addon's read path rather than getUserMedia.
+//
+// Returns the augmented list in the same shape as enumerateDevices(): an
+// array of { deviceId, kind, label } objects. Safe to call on any
+// platform — returns the browser list verbatim when ALSA isn't available.
+async function enumerateAudioDevicesAugmented() {
+  let browser = [];
   try {
-    await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop()));
-    const devices = await navigator.mediaDevices.enumerateDevices();
+    browser = await navigator.mediaDevices.enumerateDevices();
+  } catch (e) {
+    console.warn('enumerateDevices failed:', e.message);
+  }
+  if (!window.api || !window.api.alsaAvailable) return browser;
+  try {
+    const have = await window.api.alsaAvailable();
+    if (!have) return browser;
+    const alsaList = await window.api.alsaListDevices();
+    if (!Array.isArray(alsaList) || alsaList.length === 0) return browser;
+    // Group-separator option (purely visual — the deviceId is empty so
+    // the picker can't accidentally select it). Inserted after the
+    // browser-supplied entries so the existing PulseAudio/PipeWire
+    // devices remain on top — same behavior as MSHV's two-section list.
+    const augmented = browser.slice();
+    augmented.push({ deviceId: '__alsa_separator__', kind: 'audioinput',  label: '── ALSA hardware (raw) ──', isAlsaSeparator: true });
+    augmented.push({ deviceId: '__alsa_separator__', kind: 'audiooutput', label: '── ALSA hardware (raw) ──', isAlsaSeparator: true });
+    for (const d of alsaList) {
+      augmented.push({
+        deviceId: 'alsa:' + d.id,
+        kind: d.kind,
+        label: d.label,
+        groupId: 'alsa',
+        // Pass-through metadata used by future consumer wiring (card +
+        // device numbers let JTCAT/SSTV pick sensible default chunk
+        // sizes per device class).
+        alsaCard: d.card, alsaDevice: d.device, alsaIsPlughw: d.isPlughw,
+      });
+    }
+    return augmented;
+  } catch (err) {
+    console.warn('ALSA enumerate failed:', err && err.message);
+    return browser;
+  }
+}
+
+async function populateRigAudioDevices(restoreIn, restoreOut) {
+  // getUserMedia is used purely to unlock device labels. If it fails (mic
+  // blocked in Windows privacy settings, no mic present, etc.) we still want
+  // to enumerate — devices will show with empty labels but the user can at
+  // least see and pick them. Without this fallback, the Flex DAX devices
+  // never appeared in POTACAT while WSJT-X (which uses native WASAPI, not
+  // the Chromium media API) showed them all.
+  let getUserMediaError = null;
+  try {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach(t => t.stop());
+  } catch (e) {
+    getUserMediaError = e;
+    console.warn('getUserMedia failed — device labels may be hidden:', e.message);
+  }
+  try {
+    const devices = await enumerateAudioDevicesAugmented();
     const inputs = devices.filter(d => d.kind === 'audioinput');
     const outputs = devices.filter(d => d.kind === 'audiooutput');
+    const optLabel = d => d.label || d.deviceId.slice(0, 12) + '…';
+    const optAttrs = d => d.isAlsaSeparator ? ' disabled' : '';
     rigRemoteAudioInput.innerHTML = '<option value="">-- system default --</option>' +
-      inputs.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId.slice(0, 20)}</option>`).join('');
+      inputs.map(d => `<option value="${d.deviceId}"${optAttrs(d)}>${optLabel(d)}</option>`).join('');
     rigRemoteAudioOutput.innerHTML = '<option value="">-- system default --</option>' +
-      outputs.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId.slice(0, 20)}</option>`).join('');
+      outputs.map(d => `<option value="${d.deviceId}"${optAttrs(d)}>${optLabel(d)}</option>`).join('');
     if (restoreIn) rigRemoteAudioInput.value = restoreIn;
     if (restoreOut) rigRemoteAudioOutput.value = restoreOut;
+    if (getUserMediaError && inputs.length > 0 && !inputs[0].label) {
+      console.warn('Device labels hidden because microphone permission was denied. Check Windows Settings -> Privacy & security -> Microphone -> Let desktop apps access your microphone.');
+    }
   } catch (e) {
     console.warn('Could not enumerate audio devices:', e.message);
   }
@@ -3294,6 +4241,7 @@ const LOGBOOK_DEFAULTS = {
   n3fjp: { port: 1100, help: 'In N3FJP: Settings > Application Program Interface > check "TCP API Enabled". Set the port to 1100 (default). N3FJP must be running to receive QSOs. When using with WSJT-X, open WSJT-X first, then POTACAT, then N3FJP.' },
   hrd: { port: 2333, help: 'In HRD Logbook: Tools > Configure > QSO Forwarding. Under UDP Receive, check "Receive QSO notifications using UDP9/ADIF from other logging programs (eg. WSJT-X)". Set the receive port to 2333 and select your target database. POTACAT and WSJT-X can both send to this port simultaneously.' },
   macloggerdx: { port: 2237, help: 'In MacLoggerDX: Settings > enable "Receive and log WSJT-X UDP broadcasts" and set the port to 2237. POTACAT speaks the WSJT-X binary protocol. MacLoggerDX must be running to receive QSOs.' },
+  logger32: { port: 2237, help: 'In Logger32: Setup > WSJT-X Settings (or File > Setup > WSJT-X Interface, depending on version). Enable "Log QSOs received from WSJT-X" and set the UDP Server port to 2237. POTACAT speaks the WSJT-X binary protocol so Logger32 sees QSOs as if they came from WSJT-X. Logger32 must be running to receive.' },
   wavelog: { apiConfig: true },
   wrl: { port: 12060, help: 'Requires WRL Cat Control running on this computer. Download it from worldradioleague.com. WRL Cat receives QSOs via the N1MM UDP protocol. In WRL Cat: enable N1MM integration and set the UDP port to 12060. QSOs logged in POTACAT will appear in your WRL logbook automatically.' },
 };
@@ -3301,6 +4249,7 @@ const LOGBOOK_DEFAULTS = {
 function updateLogbookPortConfig() {
   const type = setLogbookType.value;
   const defaults = LOGBOOK_DEFAULTS[type];
+  logbookLog4omConfig.classList.toggle('hidden', type !== 'log4om');
   if (defaults && defaults.fileWatch) {
     logbookInstructions.innerHTML = defaults.instructions;
     logbookInstructions.classList.remove('hidden');
@@ -3337,26 +4286,60 @@ adifLogBrowseBtn.addEventListener('click', async () => {
   }
 });
 
-// ADIF import
-adifImportBtn.addEventListener('click', async () => {
-  adifImportResult.textContent = 'Importing...';
-  adifImportResult.style.color = '';
+// ADIF import — shared by three entry points: Settings → Logging → Import
+// Log, Settings → Spots → Import existing logs (right next to Hide Worked
+// Parks, where the question "how do I get my parks in here?" naturally
+// surfaces), and Quick Settings → Import existing logs (same logic).
+async function runAdifImport(resultEl) {
+  if (resultEl) {
+    resultEl.textContent = 'Importing…';
+    resultEl.style.color = '';
+  }
   try {
     const result = await window.api.importAdif();
+    if (!resultEl) return result;
     if (!result) {
-      adifImportResult.textContent = '';
+      resultEl.textContent = '';
     } else if (result.success) {
-      adifImportResult.textContent = `${result.imported} QSOs imported`;
-      adifImportResult.style.color = SOURCE_COLORS_ACTIVE.pota;
+      const parts = [`${result.imported.toLocaleString()} QSOs imported`];
+      if (result.parksAdded > 0) {
+        parts.push(`${result.parksAdded.toLocaleString()} new park ref${result.parksAdded === 1 ? '' : 's'}`);
+      }
+      resultEl.textContent = parts.join(' · ');
+      resultEl.style.color = SOURCE_COLORS_ACTIVE.pota;
     } else {
-      adifImportResult.textContent = 'Import failed';
-      adifImportResult.style.color = '#e94560';
+      resultEl.textContent = 'Import failed';
+      resultEl.style.color = '#e94560';
     }
+    return result;
   } catch (err) {
-    adifImportResult.textContent = 'Import failed';
-    adifImportResult.style.color = '#e94560';
+    if (resultEl) {
+      resultEl.textContent = 'Import failed';
+      resultEl.style.color = '#e94560';
+    }
+    return null;
   }
-});
+}
+
+adifImportBtn.addEventListener('click', () => runAdifImport(adifImportResult));
+
+const workedParksImportBtn = document.getElementById('worked-parks-import-btn');
+const workedParksImportResult = document.getElementById('worked-parks-import-result');
+if (workedParksImportBtn) {
+  workedParksImportBtn.addEventListener('click', () => runAdifImport(workedParksImportResult));
+}
+
+const quickImportLogsBtn = document.getElementById('quick-import-logs-btn');
+if (quickImportLogsBtn) {
+  quickImportLogsBtn.addEventListener('click', async () => {
+    // Collapse the Quick Settings popover so the dialog is unobstructed.
+    // The dropdown var isn't in scope yet at this point in module init —
+    // resolve lazily by ID.
+    const dd = document.getElementById('settings-dropdown');
+    if (dd) dd.classList.remove('open');
+    await runAdifImport(null);
+  });
+}
 
 potaParksBrowseBtn.addEventListener('click', async () => {
   const filePath = await window.api.choosePotaParksFile();
@@ -3504,8 +4487,16 @@ document.addEventListener('click', () => {
 const DIGI_MODES = new Set(['FT8', 'FT4', 'FT2', 'RTTY', 'FREEDV', 'JT65', 'JT9', 'PSK31', 'OLIVIA', 'MFSK', 'DATA', 'DIGU', 'DIGL']);
 function modeMatches(spotMode, selectedModes) {
   if (!selectedModes) return true;
+  // Empty-mode spots always pass — POTA activators sometimes only spot a
+  // frequency, not a mode, and hiding them on any specific mode filter
+  // surprised users. The dropdown no longer exposes an "unknown" checkbox
+  // (K3SBP 2026-05-14) so this is the new universal behavior.
+  if (!spotMode) return true;
   if (selectedModes.has(spotMode)) return true;
   if (selectedModes.has('SSB') && (spotMode === 'USB' || spotMode === 'LSB')) return true;
+  // FT8/4/2 meta-mode — single dropdown entry maps to all three FT family
+  // modes underneath. Mirrors the SSB→USB/LSB pattern.
+  if (selectedModes.has('FT') && (spotMode === 'FT8' || spotMode === 'FT4' || spotMode === 'FT2')) return true;
   if (selectedModes.has('DIGI') && DIGI_MODES.has(spotMode)) return true;
   if (selectedModes.has('FREEDV') && (spotMode === 'FREEDV' || spotMode === 'DV' || (spotMode && spotMode.startsWith('FREEDV')))) return true;
   return false;
@@ -3522,7 +4513,7 @@ function radioModeToFilter(catMode) {
   if (m === 'FT8') return 'FT8';
   if (m === 'FT4') return 'FT4';
   if (m === 'FREEDV') return 'FREEDV';
-  // DATA modes (DIGU/PKTUSB/DIGL/PKTLSB) → show all digital spots
+  // DATA modes (DIGU/PKTUSB/DIGL/PKTLSB) -> show all digital spots
   if (m === 'DIGU' || m === 'PKTUSB' || m === 'DIGL' || m === 'PKTLSB') return 'DIGI';
   return null;
 }
@@ -3544,9 +4535,21 @@ function isWorkedSpot(spot) {
     String(now.getUTCDate()).padStart(2, '0');
   const todayQsos = entries.filter(e => e.date === todayUtc);
   if (todayQsos.length === 0) return false;
-  // Match on band + mode — only hide if worked on same band AND mode today
   const spotBand = (spot.band || '').toUpperCase();
   const spotMode = (spot.mode || '').toUpperCase();
+  const spotRef = (spot.reference || '').toUpperCase();
+  // If the spot carries a park/summit reference, require that exact ref to
+  // count as "worked today" — a roving activator at a new park must not be
+  // grayed out because the operator already worked them at a different park
+  // earlier in the day. (NG9P report, 2026-04)
+  if (spotRef) {
+    return todayQsos.some(e =>
+      (e.ref || '').toUpperCase() === spotRef &&
+      (!spotBand || e.band === spotBand) &&
+      (!spotMode || e.mode === spotMode)
+    );
+  }
+  // No reference (e.g. plain DX cluster spot) — fall back to call + band + mode.
   if (spotBand || spotMode) {
     return todayQsos.some(e =>
       (!spotBand || e.band === spotBand) &&
@@ -3554,6 +4557,29 @@ function isWorkedSpot(spot) {
     );
   }
   return true;
+}
+
+/** Strict 5-field worked-spot match: CALL + REF + UTC-date + BAND + MODE.
+ *  Only matches OTA spots (those with a reference). A roving activator at a
+ *  new park stays visible because the REF differs. K8IKO request — used by
+ *  the "Hide worked CALL+park combos" filter. */
+function isWorkedSpotStrict(spot) {
+  if (!spot.reference) return false;
+  const entries = workedQsos.get(spot.callsign.toUpperCase());
+  if (!entries || entries.length === 0) return false;
+  const now = new Date();
+  const todayUtc = now.getUTCFullYear().toString() +
+    String(now.getUTCMonth() + 1).padStart(2, '0') +
+    String(now.getUTCDate()).padStart(2, '0');
+  const spotRef = spot.reference.toUpperCase();
+  const spotBand = (spot.band || '').toUpperCase();
+  const spotMode = (spot.mode || '').toUpperCase();
+  return entries.some(e =>
+    e.date === todayUtc &&
+    (e.ref || '').toUpperCase() === spotRef &&
+    (!spotBand || e.band === spotBand) &&
+    (!spotMode || e.mode === spotMode)
+  );
 }
 
 function getFiltered() {
@@ -3564,11 +4590,22 @@ function getFiltered() {
   return allSpots.filter((s) => {
     // Net spots always pass through all filters
     if (s.source === 'net') return true;
+    // Pinned spot — the user clicked this row to tune to it. Keep it
+    // visible regardless of age, source toggles, band/mode/region filters,
+    // hide-worked, etc. They're working it, possibly a weak station that
+    // pota.app's spotters can't hear — so the spot will time out from the
+    // upstream feed long before the QSO is logged. (N5SKT report: tuned
+    // spots disappearing mid-QSO forced manual log entry.) The pin clears
+    // automatically when the user clicks a different spot or logs the QSO.
+    if (lastTunedSpot &&
+        s.callsign === lastTunedSpot.callsign &&
+        s.frequency === lastTunedSpot.frequency) return true;
     const sourceOff =
       (s.source === 'pota' && !enablePota) ||
       (s.source === 'sota' && !enableSota) ||
       (s.source === 'wwff' && !enableWwff) ||
       (s.source === 'llota' && !enableLlota) ||
+      (s.source === 'tiles' && !enableTiles) ||
       (s.source === 'dxc' && !enableCluster) ||
       (s.source === 'cwspots' && !enableCwSpots) ||
       (s.source === 'rbn' && !enableRbn) ||
@@ -3584,17 +4621,35 @@ function getFiltered() {
     } else if (s.source === 'sota') {
       // SOTA spots are posted once by a human (not re-spotted like POTA)
       if (spotAgeSecs(s.spotTime) > sotaMaxAgeMin * 60) return false;
+    } else if (s.source === 'dxc') {
+      // DX cluster spots are one-shot — an operator can be in a pileup
+      // for many minutes without a fresh spot, so give DX its own window.
+      if (spotAgeSecs(s.spotTime) > dxcMaxAgeMin * 60) return false;
     } else {
       if (spotAgeSecs(s.spotTime) > maxAgeSecs) return false;
     }
     if (bands && !bands.has(s.band)) return false;
     if (!modeMatches(s.mode, modes)) return false;
     if (continents && !continents.has(s.continent)) return false;
+    // Cluster spotter-origin filter (F4HXJ): hide spots reported by stations
+    // in regions/zones the user doesn't care about. Unknown spotters
+    // (no resolution from cty.dat) always pass through.
+    if (s.source === 'dxc') {
+      if (_clusterSpotterContSet && s.spotterContinent && !_clusterSpotterContSet.has(s.spotterContinent)) return false;
+      if (_clusterSpotterCqZoneSet && s.spotterCqZone != null && !_clusterSpotterCqZoneSet.has(s.spotterCqZone)) return false;
+      if (_clusterSpotterItuZoneSet && s.spotterItuZone != null && !_clusterSpotterItuZoneSet.has(s.spotterItuZone)) return false;
+    }
     if (hideOutOfBand && isOutOfPrivilege(parseFloat(s.frequency), s.mode, licenseClass)) return false;
     if (hideWorked && isWorkedSpot(s)) return false;
+    if (hideWorkedCallRef && isWorkedSpotStrict(s)) return false;
     if (hideWorkedParks && s.source === 'pota' && s.reference && workedParksSet.has(s.reference)) return false;
     if (hideQrt && s.comments && s.comments.toLowerCase().includes('qrt')) return false;
-    if (!showHiddenSpots && isSpotHidden(s.callsign, s.frequency)) return false;
+    if (!showHiddenSpots && isSpotHidden(s.callsign, s.frequency, s.band)) return false;
+    if (maxDistMi > 0 && s.distance != null) {
+      // maxDistMi is stored in the user's chosen unit; s.distance is always in miles
+      const limitMi = distUnit === 'km' ? maxDistMi / MI_TO_KM : maxDistMi;
+      if (s.distance > limitMi) return false;
+    }
     return true;
   });
 }
@@ -3638,6 +4693,15 @@ function sortSpots(spots) {
     const bExp = enableDxe && expeditionCallsigns.has(b.callsign.toUpperCase()) ? 1 : 0;
     if (aExp !== bExp) return bExp - aExp;
 
+    // KW4FM request: when enabled, group unworked POTA/WWFF parks at the top.
+    // Within the new-park group (and within the rest), the user's column sort
+    // still applies, so this layers on top of every other sort cleanly.
+    if (prioritizeNewParks) {
+      const aNew = (a.source === 'pota' || a.source === 'wwff') && isAtnoRef(a.reference) ? 1 : 0;
+      const bNew = (b.source === 'pota' || b.source === 'wwff') && isAtnoRef(b.reference) ? 1 : 0;
+      if (aNew !== bNew) return bNew - aNew;
+    }
+
     const primary = _compareCol(a, b, sortCol, sortAsc);
     if (primary !== 0 || !sortCol2) return primary;
     return _compareCol(a, b, sortCol2, sortAsc2);
@@ -3660,6 +4724,7 @@ const HIDEABLE_COLUMNS = [
   { key: 'spotTime', label: 'Age' },
   { key: 'comments', label: 'Comments' },
   { key: 'skip', label: 'Skip' },
+  { key: 'hide', label: 'Hide' },
 ];
 
 let hiddenColumns = new Set();
@@ -3724,6 +4789,18 @@ function showColContextMenu(x, y) {
     colContextMenu.classList.add('hidden');
   });
   colContextMenu.appendChild(resetItem);
+
+  const resetWidthsItem = document.createElement('div');
+  resetWidthsItem.className = 'col-ctx-item';
+  resetWidthsItem.style.cssText = 'cursor:pointer;padding:4px 8px;';
+  resetWidthsItem.textContent = 'Reset Column Widths';
+  resetWidthsItem.addEventListener('click', () => {
+    const defaults = { ...DEFAULT_COL_PCT_OBJ };
+    saveColWidths(defaults);
+    applyColWidths(defaults);
+    colContextMenu.classList.add('hidden');
+  });
+  colContextMenu.appendChild(resetWidthsItem);
 
   // Position within viewport
   colContextMenu.classList.remove('hidden');
@@ -3801,7 +4878,7 @@ mapResizeObserver.observe(mapPaneEl);
 const COL_ORDER_KEY = 'pota-cat-col-order-v1';
 const DEFAULT_COL_ORDER = [
   'log','callsign','operator','frequency','mode','source','reference',
-  'parkName','locationDesc','grid','distance','bearing','spotTime','comments','skip'
+  'parkName','locationDesc','grid','distance','bearing','spotTime','comments','skip','hide'
 ];
 
 function loadColOrder() {
@@ -3850,23 +4927,31 @@ const COL_WIDTHS_KEY = 'pota-cat-col-pct-v10';
 const COL_WIDTHS_KEY_V9 = 'pota-cat-col-pct-v9';
 const DEFAULT_COL_PCT_OBJ = {
   log: 4, callsign: 8, operator: 7, frequency: 6, mode: 5, source: 5, reference: 6,
-  parkName: 14, locationDesc: 7, grid: 5, distance: 6, bearing: 5, spotTime: 5, comments: 10, skip: 4
+  parkName: 14, locationDesc: 7, grid: 5, distance: 6, bearing: 5, spotTime: 5, comments: 10, skip: 4, hide: 4
 };
 
 function loadColWidths() {
+  // Forward-migrate: any key added to DEFAULT_COL_PCT_OBJ later (e.g. 'hide')
+  // should pick up a sensible default instead of rendering with no width at
+  // all — otherwise table-layout gives it the entire leftover track, which
+  // reads as a massive column in the UI.
+  const fillMissing = (obj) => {
+    let changed = false;
+    for (const col of DEFAULT_COL_ORDER) {
+      if (obj[col] == null) { obj[col] = DEFAULT_COL_PCT_OBJ[col] || 5; changed = true; }
+    }
+    if (changed) saveColWidths(obj);
+    return obj;
+  };
   try {
     const saved = JSON.parse(localStorage.getItem(COL_WIDTHS_KEY));
-    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return saved;
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) return fillMissing(saved);
   } catch { /* ignore */ }
   // Migrate from v9 object format — add missing columns with defaults
   try {
     const v9 = JSON.parse(localStorage.getItem(COL_WIDTHS_KEY_V9));
     if (v9 && typeof v9 === 'object' && !Array.isArray(v9)) {
-      for (const col of DEFAULT_COL_ORDER) {
-        if (v9[col] == null) v9[col] = DEFAULT_COL_PCT_OBJ[col] || 5;
-      }
-      saveColWidths(v9);
-      return v9;
+      return fillMissing(v9);
     }
   } catch { /* ignore */ }
   return { ...DEFAULT_COL_PCT_OBJ };
@@ -4002,19 +5087,19 @@ L.Icon.Default.mergeOptions({
 // --- Colorblind-safe dual palettes ---
 const SOURCE_COLORS_NORMAL = {
   pota: '#4ecca3', sota: '#f0a500', wwff: '#26a69a',
-  llota: '#42a5f5', dxc: '#e040fb', cwspots: '#ffd740', rbn: '#00bcd4', pskr: '#ff6b6b', freedv: '#00e5ff'
+  llota: '#42a5f5', tiles: '#ab47bc', dxc: '#e040fb', cwspots: '#ffd740', rbn: '#00bcd4', pskr: '#ff6b6b', freedv: '#00e5ff'
 };
 const SOURCE_COLORS_CB = {
   pota: '#4fc3f7', sota: '#ffb300', wwff: '#29b6f6',
-  llota: '#42a5f5', dxc: '#e040fb', cwspots: '#ffd740', rbn: '#81d4fa', pskr: '#ffa726', freedv: '#00e5ff'
+  llota: '#42a5f5', tiles: '#ce93d8', dxc: '#e040fb', cwspots: '#ffd740', rbn: '#81d4fa', pskr: '#ffa726', freedv: '#00e5ff'
 };
 const SOURCE_STROKES_NORMAL = {
   pota: '#3ba882', sota: '#c47f00', wwff: '#1b7a71',
-  llota: '#1e88e5', dxc: '#ab00d9', cwspots: '#c6a700', rbn: '#0097a7', pskr: '#d84343', freedv: '#00acc1'
+  llota: '#1e88e5', tiles: '#7b1fa2', dxc: '#ab00d9', cwspots: '#c6a700', rbn: '#0097a7', pskr: '#d84343', freedv: '#00acc1'
 };
 const SOURCE_STROKES_CB = {
   pota: '#2196f3', sota: '#e6a200', wwff: '#0288d1',
-  llota: '#1e88e5', dxc: '#ab00d9', cwspots: '#c6a700', rbn: '#4fc3f7', pskr: '#e68a00', freedv: '#00acc1'
+  llota: '#1e88e5', tiles: '#9c27b0', dxc: '#ab00d9', cwspots: '#c6a700', rbn: '#4fc3f7', pskr: '#e68a00', freedv: '#00acc1'
 };
 const RBN_BAND_COLORS_NORMAL = {
   '160m': '#ff4444', '80m': '#ff8c00', '60m': '#ffd700', '40m': '#4ecca3',
@@ -4075,7 +5160,7 @@ function applyColorblindMode(enabled) {
   }
   // Update inline source label colors in Spots dropdown
   const srcLabels = { pota: '#spots-pota', sota: '#spots-sota', wwff: '#spots-wwff',
-    llota: '#spots-llota', dxc: '#spots-cluster', rbn: '#spots-rbn', pskr: '#spots-pskr' };
+    llota: '#spots-llota', tiles: '#spots-tiles', dxc: '#spots-cluster', rbn: '#spots-rbn', pskr: '#spots-pskr' };
   for (const [src, sel] of Object.entries(srcLabels)) {
     const span = document.querySelector(sel + ' + span') || document.querySelector(sel)?.parentElement?.querySelector('span');
     if (span) span.style.color = SOURCE_COLORS_ACTIVE[src];
@@ -4088,11 +5173,11 @@ function applyColorblindMode(enabled) {
 // WCAG AA high-contrast source palettes
 const SOURCE_COLORS_WCAG = {
   pota: '#5ed8ad', sota: '#f0a500', wwff: '#3cc4b8',
-  llota: '#42a5f5', dxc: '#e87fff', cwspots: '#ffe066', rbn: '#00bcd4', pskr: '#ff9090', freedv: '#00e5ff'
+  llota: '#42a5f5', tiles: '#ce93d8', dxc: '#e87fff', cwspots: '#ffe066', rbn: '#00bcd4', pskr: '#ff9090', freedv: '#00e5ff'
 };
 const SOURCE_STROKES_WCAG = {
   pota: '#42b88a', sota: '#c47f00', wwff: '#2a9e92',
-  llota: '#1e88e5', dxc: '#c040e0', cwspots: '#c6a700', rbn: '#0097a7', pskr: '#d06060', freedv: '#00acc1'
+  llota: '#1e88e5', tiles: '#9c27b0', dxc: '#c040e0', cwspots: '#c6a700', rbn: '#0097a7', pskr: '#d06060', freedv: '#00acc1'
 };
 
 function applyWcagMode(enabled) {
@@ -4121,7 +5206,7 @@ function applyWcagMode(enabled) {
     root.style.setProperty('--source-' + src, color);
   }
   const srcLabels = { pota: '#spots-pota', sota: '#spots-sota', wwff: '#spots-wwff',
-    llota: '#spots-llota', dxc: '#spots-cluster', rbn: '#spots-rbn', pskr: '#spots-pskr' };
+    llota: '#spots-llota', tiles: '#spots-tiles', dxc: '#spots-cluster', rbn: '#spots-rbn', pskr: '#spots-pskr' };
   for (const [src, sel] of Object.entries(srcLabels)) {
     const span = document.querySelector(sel + ' + span') || document.querySelector(sel)?.parentElement?.querySelector('span');
     if (span) span.style.color = SOURCE_COLORS_ACTIVE[src];
@@ -4444,7 +5529,7 @@ function gridToBoundsLocal(grid) {
   return [[south, west], [south + 1, west + 2]];
 }
 
-// Lightweight lat/lon → Maidenhead grid for the renderer (no require of Node module)
+// Lightweight lat/lon -> Maidenhead grid for the renderer (no require of Node module)
 function latLonToGridLocal(lat, lon) {
   let lng = lon + 180;
   let la = lat + 90;
@@ -4467,32 +5552,39 @@ function latLonToGridLocal(lat, lon) {
 const PRIVILEGE_RANGES = {
   us_extra: [
     [1800, 2000, 'all'], [3500, 3600, 'cw_digi'], [3600, 4000, 'phone'],
-    [7000, 7125, 'cw_digi'], [7125, 7300, 'phone'], [10100, 10150, 'all'],
-    [14000, 14150, 'cw_digi'], [14150, 14350, 'phone'], [18068, 18168, 'all'],
-    [21000, 21200, 'cw_digi'], [21200, 21450, 'phone'], [24890, 24990, 'all'],
-    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 54000, 'all'],
-    [144000, 148000, 'all'], [420000, 450000, 'all'],
+    [5330.5, 5333.5, 'all'], [5346.5, 5349.5, 'all'], [5351.5, 5366.5, 'all'], [5371.5, 5374.5, 'all'], [5403.5, 5406.5, 'all'],
+    [7000, 7125, 'cw_digi'], [7125, 7300, 'phone'], [10100, 10150, 'cw_digi'],
+    [14000, 14150, 'cw_digi'], [14150, 14350, 'phone'], [18068, 18110, 'cw_digi'], [18110, 18168, 'phone'],
+    [21000, 21200, 'cw_digi'], [21200, 21450, 'phone'], [24890, 24930, 'cw_digi'], [24930, 24990, 'all'],
+    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 50100, 'cw'], [50100, 54000, 'all'],
+    [144000, 144100, 'cw'], [144100, 148000, 'all'], [420000, 450000, 'all'],
+    [902000, 928000, 'all'], [1240000, 1300000, 'all'],
   ],
   us_advanced: [
     [1800, 2000, 'all'], [3525, 3600, 'cw_digi'], [3700, 4000, 'phone'],
-    [7025, 7125, 'cw_digi'], [7125, 7300, 'phone'], [10100, 10150, 'all'],
-    [14025, 14150, 'cw_digi'], [14175, 14350, 'phone'], [18068, 18168, 'all'],
-    [21025, 21200, 'cw_digi'], [21225, 21450, 'phone'], [24890, 24990, 'all'],
-    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 54000, 'all'],
-    [144000, 148000, 'all'], [420000, 450000, 'all'],
+    [5330.5, 5333.5, 'all'], [5346.5, 5349.5, 'all'], [5351.5, 5366.5, 'all'], [5371.5, 5374.5, 'all'], [5403.5, 5406.5, 'all'],
+    [7025, 7125, 'cw_digi'], [7125, 7300, 'phone'], [10100, 10150, 'cw_digi'],
+    [14025, 14150, 'cw_digi'], [14175, 14350, 'phone'], [18068, 18110, 'cw_digi'], [18110, 18168, 'phone'],
+    [21000, 21200, 'cw_digi'], [21225, 21450, 'phone'], [24890, 24930, 'cw_digi'], [24930, 24990, 'all'],
+    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 50100, 'cw'], [50100, 54000, 'all'],
+    [144000, 144100, 'cw'], [144100, 148000, 'all'], [420000, 450000, 'all'],
+    [902000, 928000, 'all'], [1240000, 1300000, 'all'],
   ],
   us_general: [
     [1800, 2000, 'all'], [3525, 3600, 'cw_digi'], [3800, 4000, 'phone'],
-    [7025, 7125, 'cw_digi'], [7175, 7300, 'phone'], [10100, 10150, 'all'],
-    [14025, 14150, 'cw_digi'], [14225, 14350, 'phone'], [18068, 18168, 'all'],
-    [21025, 21200, 'cw_digi'], [21275, 21450, 'phone'], [24890, 24990, 'all'],
-    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 54000, 'all'],
-    [144000, 148000, 'all'], [420000, 450000, 'all'],
+    [5330.5, 5333.5, 'all'], [5346.5, 5349.5, 'all'], [5351.5, 5366.5, 'all'], [5371.5, 5374.5, 'all'], [5403.5, 5406.5, 'all'],
+    [7025, 7125, 'cw_digi'], [7175, 7300, 'phone'], [10100, 10150, 'cw_digi'],
+    [14025, 14150, 'cw_digi'], [14225, 14350, 'phone'], [18068, 18110, 'cw_digi'], [18110, 18168, 'phone'],
+    [21025, 21200, 'cw_digi'], [21275, 21450, 'phone'], [24890, 24930, 'cw_digi'], [24930, 24990, 'all'],
+    [28000, 28300, 'cw_digi'], [28300, 29700, 'phone'], [50000, 50100, 'cw'], [50100, 54000, 'all'],
+    [144000, 144100, 'cw'], [144100, 148000, 'all'], [420000, 450000, 'all'],
+    [902000, 928000, 'all'], [1240000, 1300000, 'all'],
   ],
   us_technician: [
     [3525, 3600, 'cw'], [7025, 7125, 'cw'], [21025, 21200, 'cw'],
-    [28000, 28300, 'cw_digi'], [28300, 28500, 'phone'], [50000, 54000, 'all'],
-    [144000, 148000, 'all'], [420000, 450000, 'all'],
+    [28000, 28300, 'cw_digi'], [28300, 28500, 'phone'], [50000, 50100, 'cw'], [50100, 54000, 'all'],
+    [144000, 144100, 'cw'], [144100, 148000, 'all'], [420000, 450000, 'all'],
+    [902000, 928000, 'all'], [1240000, 1300000, 'all'],
   ],
   ca_basic: [
     [50000, 54000, 'all'], [144000, 148000, 'all'], [420000, 450000, 'all'],
@@ -4507,7 +5599,7 @@ const PRIVILEGE_RANGES = {
 
 const SOURCE_LABELS = {
   pota: 'POTA', sota: 'SOTA', dxc: 'DX', cwspots: 'CW',
-  rbn: 'RBN', wwff: 'WWFF', llota: 'LLOTA', pskr: 'FreeDV', net: 'NET',
+  rbn: 'RBN', wwff: 'WWFF', llota: 'LLOTA', tiles: 'Tiles', pskr: 'FreeDV', net: 'NET',
 };
 const CW_DIGI_MODES = new Set(['CW', 'FT8', 'FT4', 'FT2', 'RTTY', 'DIGI', 'JS8', 'PSK31', 'PSK']);
 const PHONE_MODES = new Set(['SSB', 'USB', 'LSB', 'FM', 'AM']);
@@ -4580,7 +5672,7 @@ function updateMapMarkers(filtered) {
     const logBtnHtml = enableLogging
       ? ` <button class="log-popup-btn" data-call="${s.callsign}" data-freq="${s.frequency}" data-mode="${s.mode}" data-ref="${s.reference || ''}" data-name="${(s.parkName || '').replace(/"/g, '&quot;')}" data-source="${s.source || ''}" data-wwff-ref="${s.wwffReference || ''}" data-wwff-name="${(s.wwffParkName || '').replace(/"/g, '&quot;')}">Log</button>`
       : '';
-    const mapNewPark = workedParksSet.size > 0 && (s.source === 'pota' || s.source === 'wwff') && s.reference && !workedParksSet.has(s.reference);
+    const mapNewPark = (s.source === 'pota' || s.source === 'wwff') && isAtnoRef(s.reference);
     const newBadge = mapNewPark ? ` <span style="background:${SOURCE_COLORS_ACTIVE.pota};color:#000;font-size:10px;font-weight:bold;padding:1px 4px;border-radius:3px;">NEW</span>` : '';
     const expMeta = expeditionMeta.get(s.callsign.toUpperCase());
     const expTitle = expMeta ? `DX Expedition: ${expMeta.entity}` : 'DX Expedition';
@@ -4679,6 +5771,7 @@ function startScan() {
   const list = getScanList();
   if (list.length === 0) return;
   scanning = true;
+  scanVisitedFreqs.clear();
   // Resume from the spot matching the radio's current frequency, or start at 0
   scanIndex = 0;
   if (radioFreqKhz !== null) {
@@ -4694,6 +5787,7 @@ function startScan() {
 function stopScan() {
   scanning = false;
   if (scanTimer) { clearTimeout(scanTimer); scanTimer = null; }
+  scanVisitedFreqs.clear();
   // Flush any buffered spots so table shows latest data
   if (pendingSpots) {
     allSpots = pendingSpots;
@@ -4711,14 +5805,17 @@ function scanStep() {
   // Apply buffered spot updates between dwell steps
   if (pendingSpots) {
     const prevList = getScanList();
-    const prevFreq = prevList.length > 0 && scanIndex < prevList.length
-      ? prevList[scanIndex].frequency : null;
+    const prevSpot = (prevList.length > 0 && scanIndex < prevList.length)
+      ? prevList[scanIndex] : null;
     allSpots = pendingSpots;
     pendingSpots = null;
-    // Re-find position in updated list
-    if (prevFreq) {
+    // Re-find the same spot in the updated list. Match on (callsign, frequency)
+    // rather than frequency alone — if two spots share a frequency, a freq-only
+    // match would snap back to the first of them, stranding the scan. (issue #23)
+    if (prevSpot) {
       const newList = getScanList();
-      const idx = newList.findIndex(s => s.frequency === prevFreq);
+      const idx = newList.findIndex(s =>
+        s.frequency === prevSpot.frequency && s.callsign === prevSpot.callsign);
       if (idx >= 0) scanIndex = idx;
       // if not found, scanIndex stays — will be clamped below
     }
@@ -4726,7 +5823,10 @@ function scanStep() {
 
   const list = getScanList();
   if (list.length === 0) { stopScan(); return; }
-  if (scanIndex >= list.length) scanIndex = 0;
+  if (scanIndex >= list.length) {
+    scanIndex = 0;
+    scanVisitedFreqs.clear(); // wrapping to top starts a fresh pass
+  }
 
   const spot = list[scanIndex];
   lastTunedSpot = spot;
@@ -4739,10 +5839,14 @@ function scanStep() {
   render();
 
   scanTimer = setTimeout(() => {
-    // Skip past any spots on the same frequency (dwell once per frequency, not per spot)
-    const curFreq = spot.frequency;
+    // Dwell once per frequency per pass — record the freq we just dwelled on
+    // and skip any subsequent spots on the same freq, whether adjacent in the
+    // list or several rows apart. Cleared on wrap so the next pass starts clean.
+    scanVisitedFreqs.add(spot.frequency);
     scanIndex++;
-    while (scanIndex < list.length && list[scanIndex].frequency === curFreq) scanIndex++;
+    while (scanIndex < list.length && scanVisitedFreqs.has(list[scanIndex].frequency)) {
+      scanIndex++;
+    }
     scanStep();
   }, scanDwell * 1000);
 }
@@ -4752,20 +5856,28 @@ scanBtn.addEventListener('click', () => {
 });
 
 document.addEventListener('keydown', (e) => {
+  // Don't intercept F-keys that are part of a modifier combo — those are
+  // owned by the user-defined hotkey table below (Ctrl+F1, Alt+F2, etc.).
+  // N4BJH 2026-05-12: Ctrl+F1 was getting swallowed by the F1 help handler
+  // because this listener didn't check modifiers, and the user-defined
+  // tune binding never reached the rig.
+  const bareFKey = !e.ctrlKey && !e.altKey && !e.metaKey;
   // F1 — Hotkeys help
-  if (e.key === 'F1' && !e.target.matches('input, select, textarea')) {
+  if (e.key === 'F1' && bareFKey && !e.shiftKey && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
     document.getElementById('hotkeys-dialog').showModal();
     return;
   }
   // F2 — QSO Log pop-out window
-  if (e.key === 'F2' && !e.target.matches('input, select, textarea')) {
+  if (e.key === 'F2' && bareFKey && !e.shiftKey && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
     window.api.qsoPopoutOpen(); // opens or focuses existing pop-out
     return;
   }
-  // F4 — Test cat celebration animation (Shift+F4 for mega)
-  if (e.key === 'F4' && !e.target.matches('input, select, textarea')) {
+  // F4 — Test cat celebration animation (Shift+F4 for mega). Shift is
+  // an intentional in-handler branch, but Ctrl/Alt+F4 belong to user
+  // bindings and must fall through.
+  if (e.key === 'F4' && bareFKey && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
     if (e.shiftKey) {
       showMegaCelebration('500 QSOs today! You are UNSTOPPABLE!');
@@ -4775,14 +5887,14 @@ document.addEventListener('keydown', (e) => {
     return;
   }
   // F5 — Check for updates
-  if (e.key === 'F5' && !e.target.matches('input, select, textarea')) {
+  if (e.key === 'F5' && bareFKey && !e.shiftKey && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
     window.api.checkForUpdates();
     showLogToast('Checking for updates...', { duration: 2000 });
     return;
   }
   // F11 — Welcome screen
-  if (e.key === 'F11' && !e.target.matches('input, select, textarea')) {
+  if (e.key === 'F11' && bareFKey && !e.shiftKey && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
     checkFirstRun(true);
     return;
@@ -4815,9 +5927,10 @@ document.addEventListener('keydown', (e) => {
     window.api.tune(spot.frequency, spot.mode, spot.bearing);
     if (spot.lat != null && spot.lon != null) showTuneArc(spot.lat, spot.lon, spot.frequency, spot.source);
     render();
-    // Scroll the tuned row into view
+    // Scroll the tuned row to the center of the table viewport so the user
+    // doesn't have to hunt for it as new spots reflow above/below. (N5SKT.)
     const onFreqRow = tbody.querySelector('.on-freq');
-    if (onFreqRow) onFreqRow.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    if (onFreqRow) onFreqRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
     return;
   }
   // Enter — tune to selected spot (same as clicking the row)
@@ -4835,14 +5948,13 @@ document.addEventListener('keydown', (e) => {
     window.api.tune(newFreq, lastTunedSpot.mode, lastTunedSpot.bearing);
     return;
   }
-  // S — Toggle split mode
-  if (e.key === 's' && !e.target.matches('input, select, textarea')) {
-    e.preventDefault();
-    enableSplit = !enableSplit;
-    window.api.saveSettings({ enableSplit });
-    showLogToast(enableSplit ? 'Split mode ON' : 'Split mode OFF', { duration: 1500 });
-    return;
-  }
+  // (Removed: `S` toggle for split mode. The shortcut's `target.matches`
+  // guard only excluded form inputs, not buttons — clicking a button left
+  // it focused, so a stray `s` keystroke flipped split silently. Multiple
+  // operators ended up with split persisted on across sessions and didn't
+  // know why their TX was on a different VFO. Toggle is now Settings-only,
+  // and a status-bar SPLIT pill makes the state obvious when it's enabled.
+  // KQ4MHD report 2026-04-30.)
   // Ctrl+A — Prevent select-all
   if (e.key.toLowerCase() === 'a' && (e.ctrlKey || e.metaKey) && !e.target.matches('input, select, textarea')) {
     e.preventDefault();
@@ -4960,9 +6072,14 @@ async function openQuickRespot() {
   bar.style.color = SOURCE_COLORS_ACTIVE[targets[0]];
   dlg.dataset.targets = JSON.stringify(targets);
 
-  // Comment template — pick based on network type
+  // Comment template — pick based on network type (first target wins).
   const commentField = document.getElementById('respot-comment');
-  const tmpl = targets.includes('dxc') ? dxRespotTemplate : respotTemplate;
+  const tmplNetwork = targets.includes('dxc') ? 'dxc'
+    : targets.includes('pota') ? 'pota'
+    : targets.includes('wwff') ? 'wwff'
+    : targets.includes('llota') ? 'llota'
+    : 'pota';
+  const tmpl = respotTemplateFor(tmplNetwork);
   const spotQrz = s.callsign ? qrzData.get(s.callsign.toUpperCase().split('/')[0]) : null;
   const spotFirstname = (spotQrz && (cleanQrzName(spotQrz.nickname) || cleanQrzName(spotQrz.fname))) || 'OM';
   commentField.value = tmpl
@@ -4985,14 +6102,10 @@ document.getElementById('respot-send').addEventListener('click', async () => {
   const commentText = document.getElementById('respot-comment').value.trim();
   const sendBtn = document.getElementById('respot-send');
 
-  // Persist template based on network type
-  if (targets.includes('dxc')) {
-    dxRespotTemplate = commentText || dxRespotTemplate;
-    window.api.saveSettings({ dxRespotTemplate });
-  } else {
-    respotTemplate = commentText || respotTemplate;
-    window.api.saveSettings({ respotTemplate });
-  }
+  // The user's per-spot comment is one-shot. The re-spot template
+  // lives in Settings → Spots and is only changed there. (Was a
+  // bug: typing "QRT" once into a re-spot turned that into the
+  // user's permanent template until they hand-edited settings.json.)
 
   const data = {
     callsign: s.callsign,
@@ -5029,6 +6142,11 @@ document.getElementById('respot-send').addEventListener('click', async () => {
 document.getElementById('respot-cancel').addEventListener('click', () => {
   document.getElementById('respot-dialog').close();
 });
+// Close-X button — CSP blocks inline onclick handlers, so this needs
+// to be wired in JS instead of in the HTML.
+document.getElementById('respot-dialog-close').addEventListener('click', () => {
+  document.getElementById('respot-dialog').close();
+});
 
 // --- DX Command Bar ---
 const dxCommandNode = document.getElementById('dx-command-node');
@@ -5038,6 +6156,49 @@ const dxSpotNote = document.getElementById('dx-spot-note');
 let showDxBar = false;
 let dxCommandPreferredNode = '';
 let dxSpotComment = localStorage.getItem('dx-spot-comment') || 'great signal';
+
+// Spotter-origin filter for DX cluster spots (F4HXJ 2026-05-15: hide spots
+// reported by stations in regions whose propagation isn't useful from your
+// QTH). Each var is null = "no filter on this dimension". The renderer
+// resolves the spotter's continent/CQ/ITU zone in main's buildClusterSpot.
+let _clusterSpotterContSet = null;     // Set of 'AF','AS',... or null
+let _clusterSpotterCqZoneSet = null;   // Set of integers or null
+let _clusterSpotterItuZoneSet = null;  // Set of integers or null
+
+/** Parse "14,15,33" or "1-10,15,27-30" → Set of ints. Empty/blank → null. */
+function _parseZoneSpec(text) {
+  if (!text || !String(text).trim()) return null;
+  const set = new Set();
+  String(text).split(',').forEach((part) => {
+    const t = part.trim();
+    if (!t) return;
+    const range = t.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (range) {
+      const lo = parseInt(range[1], 10);
+      const hi = parseInt(range[2], 10);
+      if (Number.isFinite(lo) && Number.isFinite(hi) && lo <= hi) {
+        for (let i = lo; i <= hi; i++) set.add(i);
+      }
+    } else {
+      const n = parseInt(t, 10);
+      if (Number.isFinite(n)) set.add(n);
+    }
+  });
+  return set.size ? set : null;
+}
+
+/** Continents array → Set or null. Empty / all-6 → null (= pass everything). */
+function _parseContinentList(arr) {
+  const all = ['AF', 'AS', 'EU', 'NA', 'OC', 'SA'];
+  if (!Array.isArray(arr) || !arr.length || arr.length >= all.length) return null;
+  return new Set(arr.map((c) => String(c).toUpperCase()).filter((c) => all.includes(c)));
+}
+
+function applyClusterSpotterFilters(settings) {
+  _clusterSpotterContSet     = _parseContinentList(settings.clusterSpotterContinents);
+  _clusterSpotterCqZoneSet   = _parseZoneSpec(settings.clusterSpotterCqZones);
+  _clusterSpotterItuZoneSet  = _parseZoneSpec(settings.clusterSpotterItuZones);
+}
 
 function prefillDxCommand(spot) {
   if (!spot || spot.source !== 'dxc' || !showDxBar || !enableCluster) return;
@@ -5121,13 +6282,14 @@ document.getElementById('dx-command-send').addEventListener('click', sendDxComma
 
 // --- Log Type Picker ---
 const LOG_TYPE_SOURCE_MAP = { pota: 'pota', sota: 'sota', wwff: 'wwff', llota: 'llota', dx: 'dxc' };
-const LOG_TYPE_PLACEHOLDERS = { pota: 'e.g. 1234 or 1234, 5678 (auto-prefix from call)', sota: 'e.g. W6/CT-001', wwff: 'e.g. KFF-1234 or KFF-1234, KFF-5678', llota: 'e.g. US-0001 or US-0001, US-0002' };
 
-function selectLogType(type) {
-  logSelectedType = type;
+// Repaint the chip picker so each active type's chip is highlighted.
+// Multi-type spots have multiple OTA chips lit simultaneously; DX is
+// exclusive with the OTA group.
+function refreshLogTypeChips() {
   logTypePicker.querySelectorAll('.log-type-chip').forEach(chip => {
     const ct = chip.dataset.type;
-    const isActive = ct === type;
+    const isActive = (ct === 'dx') ? logDxActive : logActiveTypes.has(ct);
     chip.classList.toggle('active', isActive);
     if (isActive) {
       const color = ct === 'dx' ? SOURCE_COLORS_ACTIVE.dxc : SOURCE_COLORS_ACTIVE[ct] || '#888';
@@ -5138,16 +6300,77 @@ function selectLogType(type) {
       chip.style.color = '';
     }
   });
-  // Show/hide reference input (not for DX or no selection)
-  const showRef = type && type !== 'dx';
-  logRefInputSection.classList.toggle('hidden', !showRef);
-  if (showRef) {
-    logRefInput.placeholder = LOG_TYPE_PLACEHOLDERS[type] || '';
+  // Multi-ref section visible whenever any OTA type is active.
+  logMultiRefSection.classList.toggle('hidden', logActiveTypes.size === 0);
+  // Per-program rows show only for active types.
+  for (const t of LOG_OTA_TYPES) {
+    logRefRows[t].style.display = logActiveTypes.has(t) ? '' : 'none';
   }
-  if (!showRef) {
-    logRefInput.value = '';
-    logRefName.textContent = '';
+  // Legacy compat: surface the priority-primary type for code that reads it.
+  logSelectedType = getLogPrimaryType();
+}
+
+// Activate a specific OTA type, optionally pre-filling its ref input from
+// the current spot. Used both by chip clicks and by openLogPopup.
+function activateLogType(type, opts = {}) {
+  if (type === 'dx') {
+    logDxActive = true;
+    logActiveTypes.clear();
+    LOG_OTA_TYPES.forEach(t => { logRefInputs[t].value = ''; logRefNames[t].textContent = ''; });
+    refreshLogTypeChips();
+    updateLogRespot();
+    return;
   }
+  if (!LOG_OTA_TYPES.includes(type)) return;
+  logDxActive = false;
+  const wasActive = logActiveTypes.has(type);
+  logActiveTypes.add(type);
+  // Pre-fill from spot context only if input is empty (don't clobber user edits).
+  if (!wasActive && !logRefInputs[type].value && currentLogSpot) {
+    const refField = type + 'Reference';
+    const nameField = type + 'ParkName';
+    if (currentLogSpot[refField]) {
+      logRefInputs[type].value = currentLogSpot[refField];
+      logRefNames[type].textContent = currentLogSpot[nameField] || '';
+    } else if (type === currentLogSpot.source && currentLogSpot.reference) {
+      logRefInputs[type].value = currentLogSpot.reference;
+      logRefNames[type].textContent = currentLogSpot.parkName || '';
+    }
+  }
+  refreshLogTypeChips();
+  updateLogRespot();
+  // Auto-focus the input that just appeared (only when invoked from a chip
+  // click, not a programmatic activate during openLogPopup).
+  if (opts.focus) logRefInputs[type].focus();
+}
+
+function deactivateLogType(type) {
+  if (type === 'dx') {
+    logDxActive = false;
+    refreshLogTypeChips();
+    updateLogRespot();
+    return;
+  }
+  if (!LOG_OTA_TYPES.includes(type)) return;
+  logActiveTypes.delete(type);
+  logRefInputs[type].value = '';
+  logRefNames[type].textContent = '';
+  refreshLogTypeChips();
+  updateLogRespot();
+}
+
+// Single-arg shim used by openLogPopup's existing call sites — clears
+// everything then activates the given primary type. Multi-type spots
+// activate additional types separately after.
+function selectLogType(type) {
+  logActiveTypes.clear();
+  logDxActive = false;
+  LOG_OTA_TYPES.forEach(t => { logRefInputs[t].value = ''; logRefNames[t].textContent = ''; });
+  if (type) {
+    if (type === 'dx') logDxActive = true;
+    else if (LOG_OTA_TYPES.includes(type)) activateLogType(type);
+  }
+  refreshLogTypeChips();
   updateLogRespot();
 }
 
@@ -5157,19 +6380,16 @@ function updateLogRespot() {
   const respotLabel = document.getElementById('log-respot-label');
   const respotComment = document.getElementById('log-respot-comment');
   const respotCommentLabel = document.getElementById('log-respot-comment-label');
-  const ref = logRefInput.value.trim().toUpperCase();
   const targets = [];
   if (!myCallsign) { /* no respot without callsign */ }
-  else if (logSelectedType === 'pota' && ref) {
-    targets.push('pota');
-    // Check for dual-park WWFF
-    if (currentLogSpot && currentLogSpot.wwffReference) targets.push('wwff');
-  } else if (logSelectedType === 'wwff' && ref) {
-    targets.push('wwff');
-  } else if (logSelectedType === 'llota' && ref) {
-    targets.push('llota');
-  } else if (logSelectedType === 'dx' && clusterConnected) {
+  else if (logDxActive && clusterConnected) {
     targets.push('dxc');
+  } else {
+    // Multi-type: each active OTA type with a non-empty input is a respot
+    // candidate. POTA/WWFF/LLOTA all have respot endpoints; SOTA does not.
+    if (logActiveTypes.has('pota') && logRefInputs.pota.value.trim()) targets.push('pota');
+    if (logActiveTypes.has('wwff') && logRefInputs.wwff.value.trim()) targets.push('wwff');
+    if (logActiveTypes.has('llota') && logRefInputs.llota.value.trim()) targets.push('llota');
   }
 
   if (targets.length) {
@@ -5186,7 +6406,12 @@ function updateLogRespot() {
     labelTextNode.textContent = ' ' + verb + labelNames;
     respotLabel.style.color = SOURCE_COLORS_ACTIVE[targets[0]];
     respotCheckbox.checked = respotDefault;
-    respotComment.value = targets.includes('dxc') ? dxRespotTemplate : respotTemplate;
+    const tmplNetwork = targets.includes('dxc') ? 'dxc'
+      : targets.includes('pota') ? 'pota'
+      : targets.includes('wwff') ? 'wwff'
+      : targets.includes('llota') ? 'llota'
+      : 'pota';
+    respotComment.value = respotTemplateFor(tmplNetwork);
     respotCommentLabel.style.display = respotCheckbox.checked ? '' : 'none';
     respotCheckbox.onchange = () => { respotCommentLabel.style.display = respotCheckbox.checked ? '' : 'none'; };
   } else {
@@ -5196,33 +6421,44 @@ function updateLogRespot() {
   }
 }
 
-// Type chip click handlers
+// Type chip click handlers — multi-toggle for OTA types, exclusive for DX.
 logTypePicker.addEventListener('click', (e) => {
   const chip = e.target.closest('.log-type-chip');
   if (!chip) return;
   const type = chip.dataset.type;
-  selectLogType(logSelectedType === type ? '' : type);
+  if (type === 'dx') {
+    if (logDxActive) { logDxActive = false; refreshLogTypeChips(); updateLogRespot(); }
+    else activateLogType('dx');
+  } else {
+    if (logActiveTypes.has(type)) deactivateLogType(type);
+    else activateLogType(type, { focus: true });
+  }
 });
 
-// Debounced reference lookup — supports comma-separated refs
-let logRefLookupTimer = null;
-logRefInput.addEventListener('input', () => {
-  clearTimeout(logRefLookupTimer);
-  const raw = logRefInput.value.trim().toUpperCase();
-  if (raw.length < 3) { logRefName.textContent = ''; updateLogRespot(); return; }
-  logRefLookupTimer = setTimeout(async () => {
-    const refs = raw.split(',').map(r => r.trim()).filter(Boolean);
-    const names = [];
-    for (const ref of refs) {
-      if (ref.length < 3) continue;
-      try {
-        const park = await window.api.getPark(ref);
-        if (park && park.name) names.push(`${ref}: ${park.name}`);
-      } catch { /* skip */ }
-    }
-    logRefName.textContent = names.join('\n');
-    updateLogRespot();
-  }, 400);
+// Debounced reference lookup — supports comma-separated refs.
+// Mirrors the old single-input lookup, now per-program.
+const logRefLookupTimers = {};
+LOG_OTA_TYPES.forEach(type => {
+  const input = logRefInputs[type];
+  const nameEl = logRefNames[type];
+  input.addEventListener('input', () => {
+    clearTimeout(logRefLookupTimers[type]);
+    const raw = input.value.trim().toUpperCase();
+    if (raw.length < 3) { nameEl.textContent = ''; updateLogRespot(); return; }
+    logRefLookupTimers[type] = setTimeout(async () => {
+      const refs = raw.split(',').map(r => r.trim()).filter(Boolean);
+      const names = [];
+      for (const ref of refs) {
+        if (ref.length < 3) continue;
+        try {
+          const park = await window.api.getPark(ref);
+          if (park && park.name) names.push(`${ref}: ${park.name}`);
+        } catch { /* skip */ }
+      }
+      nameEl.textContent = names.join('\n');
+      updateLogRespot();
+    }, 400);
+  });
 });
 
 // --- Quick Log (Ctrl+L) ---
@@ -5233,24 +6469,28 @@ function openQuickLog() {
     showLogToast('Enable QSO Logging in Settings first', { warn: true, duration: 3000 });
     return;
   }
-  // Build a synthetic spot from the radio's current frequency/mode
-  const freqKhz = radioFreqKhz || 14074;
-  const mode = radioMode || 'SSB';
-  const syntheticSpot = {
-    callsign: '',
-    frequency: String(freqKhz),
-    mode: mode,
-    source: '',
-    reference: '',
-    parkName: '',
-  };
-  openLogPopup(syntheticSpot);
-  // Clear callsign and name fields, make callsign editable & focused
-  logCallsign.value = '';
-  logCallsign.readOnly = false;
-  logOpName.value = '';
-  selectLogType('');
-  logCallsign.focus();
+  // W9TEF "ragchew logger" — Ctrl+L now opens the persistent log pop-out
+  // window (renderer/log-popout.html) instead of the modal dialog. The
+  // spot-click → openLogPopup() path is unchanged: that flow has richer
+  // pre-fill (park name, source, etc.) that the ragchew form doesn't need.
+  // Pass current rig freq/mode + any active activation context so a ragchew
+  // during an activation is still tagged with mySig/mySigInfo on save.
+  const activationCtx = (activationActive && activatorParkRefs.length > 0)
+    ? { mySig: 'POTA', mySigInfo: activatorParkRefs[0].ref }
+    : null;
+  // If a spot is currently tuned (user QSY'd via the table), pre-fill the
+  // callsign from that spot — operator hits Ctrl+L right after tuning,
+  // expects to start typing RST immediately. The popout sees `callsign`
+  // in the prefill and skips its callsign-input focus, jumping straight
+  // to RST Sent.
+  const tunedCall = (lastTunedSpot && lastTunedSpot.callsign) ? lastTunedSpot.callsign : '';
+  window.api.openLogPopout({
+    callsign: tunedCall,
+    freqKhz: radioFreqKhz || null,
+    mode: radioMode || null,
+    power: radioPower || lastLogPower || null,
+    activationCtx,
+  });
 }
 
 // Debounced QRZ name lookup when typing callsign in Quick Log mode
@@ -5314,6 +6554,37 @@ window.api.onActmapPopoutStatus((open) => {
     });
   }
 });
+
+// --- Bandspread Pop-out ---
+window.api.onBandspreadPopoutStatus((open) => {
+  _bandspreadPopoutOpen = open;
+  if (open) {
+    // Send the current filtered view immediately so the popout doesn't have
+    // to wait for the next spot refresh / filter change to populate.
+    pushBandspreadView(sortSpots(getFiltered()));
+  }
+});
+
+// Bandspread-side click-to-tune: match the spot in our list and run the same
+// "tune from table" path so the row gets the .on-freq highlight, scroll-into-
+// view, and prefilled DX command — same UX as a freq-cell click here.
+if (window.api.onBandspreadTunedSpot) {
+  window.api.onBandspreadTunedSpot((payload) => {
+    if (!payload || !payload.callsign) return;
+    const wantCall = payload.callsign.toUpperCase();
+    const wantFreq = parseFloat(payload.frequency);
+    const match = allSpots.find(s =>
+      (s.callsign || '').toUpperCase() === wantCall &&
+      Math.abs(parseFloat(s.frequency) - wantFreq) < 0.5);
+    if (!match) return;
+    lastTunedSpot = match;
+    notifyVfoTunedSpot(match);
+    if (typeof prefillDxCommand === 'function') prefillDxCommand(match);
+    render();
+    const onFreqRow = tbody && tbody.querySelector('.on-freq');
+    if (onFreqRow) onFreqRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  });
+}
 
 // --- JTCAT Pop-out ---
 window.api.onJtcatPopoutStatus((open) => {
@@ -5458,7 +6729,7 @@ function saveViewState() {
 
 viewTableBtn.addEventListener('click', () => {
   if (currentView === 'rbn' || currentView === 'dxcc' || currentView === 'jtcat' || currentView === 'directory') {
-    // Switching from exclusive view → table only
+    // Switching from exclusive view -> table only
     if (currentView === 'jtcat') stopJtcatView();
     currentView = 'table';
     showTable = true;
@@ -5489,7 +6760,7 @@ viewMapBtn.addEventListener('click', () => {
     return;
   }
   if (currentView === 'rbn' || currentView === 'dxcc' || currentView === 'jtcat' || currentView === 'directory') {
-    // Switching from exclusive view → map only
+    // Switching from exclusive view -> map only
     if (currentView === 'jtcat') stopJtcatView();
     currentView = 'map';
     showTable = false;
@@ -5514,6 +6785,12 @@ viewMapBtn.addEventListener('click', () => {
 });
 
 viewRbnBtn.addEventListener('click', () => setView('rbn'));
+if (viewConditionsBtn) viewConditionsBtn.addEventListener('click', () => {
+  // Conditions is a popout, not an in-window view — keeps the main app
+  // on whatever spot view the user was hunting from, and the panel can
+  // ride along on a second monitor.
+  window.api.conditionsPopoutOpen();
+});
 if (viewDirectoryBtn) viewDirectoryBtn.addEventListener('click', () => {
   if (directoryNets.length === 0 && directorySwl.length === 0) {
     window.api.fetchDirectory();
@@ -5543,12 +6820,20 @@ if (viewsDropdown) {
   });
 }
 
-viewJtcatBtn.addEventListener('click', () => {
-  window.api.jtcatPopoutOpen();
+// Null-safe wiring: missing DOM elements (e.g. from a partial pull / merge
+// conflict on index.html) must not blow up the rest of the renderer init.
+// A single uncaught TypeError here brought down Jonathan (KM4CFT)'s whole
+// window — no clicks anywhere worked because every later addEventListener
+// in this file never ran.
+function bindClick(el, handler) {
+  if (el && typeof el.addEventListener === 'function') el.addEventListener('click', handler);
+}
+bindClick(viewJtcatBtn, () => window.api.jtcatPopoutOpen());
+bindClick(document.getElementById('view-sstv-btn'), () => window.api.sstvPopoutOpen());
+bindClick(document.getElementById('view-bandspread-btn'), () => {
+  if (window.api.bandspreadPopoutOpen) window.api.bandspreadPopoutOpen();
 });
-document.getElementById('vfo-popout-btn').addEventListener('click', () => {
-  window.api.vfoPopoutOpen();
-});
+bindClick(document.getElementById('vfo-popout-btn'), () => window.api.vfoPopoutOpen());
 dxccBoardBtn.addEventListener('click', () => {
   if (!enableDxcc) {
     enableDxcc = true;
@@ -5612,7 +6897,7 @@ function enrichSpotsForPopout(filtered) {
     isWorkedToday: workedQsos.has(s.callsign.toUpperCase()) && isWorkedSpot(s),
     isExpedition: enableDxe && expeditionCallsigns.has(s.callsign.toUpperCase()),
     expeditionEntity: (expeditionMeta.get(s.callsign.toUpperCase()) || {}).entity || '',
-    isNewPark: workedParksSet.size > 0 && (s.source === 'pota' || s.source === 'wwff') && s.reference && !workedParksSet.has(s.reference),
+    isNewPark: (s.source === 'pota' || s.source === 'wwff') && isAtnoRef(s.reference),
     isOop: isOutOfPrivilege(parseFloat(s.frequency), s.mode, licenseClass),
     isWatched: watchlistMatch(watchlist, s.callsign, s.band, s.mode),
     opName: qrzDisplayName(qrzData.get(s.callsign.toUpperCase().split('/')[0])),
@@ -5788,6 +7073,8 @@ function render() {
 
   spotCountEl.textContent = `${filtered.length} spots`;
   updateParksStatsOverlay();
+  pushJtcatSpotsHighlight(filtered);
+  pushBandspreadView(filtered);
 
   if (showTable) {
     tbody.innerHTML = '';
@@ -5834,7 +7121,7 @@ function render() {
       }
 
       // New park indicator (POTA/WWFF spot with a reference not in worked parks)
-      const isNewPark = workedParksSet.size > 0 && (s.source === 'pota' || s.source === 'wwff') && s.reference && !workedParksSet.has(s.reference);
+      const isNewPark = (s.source === 'pota' || s.source === 'wwff') && isAtnoRef(s.reference);
       if (isNewPark) {
         tr.classList.add('new-park');
       }
@@ -5854,7 +7141,7 @@ function render() {
       }
 
       // Mark hidden spots visually when "show hidden" is on
-      if (showHiddenSpots && isSpotHidden(s.callsign, s.frequency)) {
+      if (showHiddenSpots && isSpotHidden(s.callsign, s.frequency, s.band)) {
         tr.classList.add('spot-hidden-row');
       }
 
@@ -5993,6 +7280,33 @@ function render() {
         evBadge.textContent = matchedEvent.badge || 'EVT';
         callTd.appendChild(evBadge);
       }
+      // Spot history ⓘ — POTA/WWFF use POTA.app's spot/comments endpoint;
+      // DXC/RBN use POTACAT's local non-deduped history buffers. Net spots
+      // and other sources don't have history available, so no icon.
+      // Built up-front so the cells-loop below can attach it to the Reference
+      // cell (moved off the Callsign cell per user request).
+      let histBtn = null;
+      if (s.source === 'pota' || s.source === 'wwff' || s.source === 'dxc' || s.source === 'rbn') {
+        histBtn = document.createElement('span');
+        histBtn.className = 'spot-history-btn';
+        histBtn.textContent = '\u24D8'; // ⓘ
+        histBtn.title = 'Show spot history';
+        histBtn.dataset.histSource = s.source;
+        histBtn.dataset.histCall = s.callsign;
+        histBtn.dataset.histRef = s.reference || '';
+        histBtn.addEventListener('click', (e) => {
+          e.stopPropagation(); // don't tune from icon click
+          showSpotHistoryPopover(histBtn, {
+            source: s.source,
+            callsign: s.callsign,
+            reference: s.reference || '',
+            // POTA's /spot/activator response includes a `count` per spot —
+            // total spots logged for this activation. Carry it through so the
+            // popover can show context even when our local buffer is sparse.
+            activationCount: typeof s.count === 'number' ? s.count : null,
+          });
+        });
+      }
       cellMap.set('callsign', callTd);
 
       // Operator name cell (from QRZ lookup)
@@ -6019,13 +7333,20 @@ function render() {
       const refDisplay = s.wwffReference ? s.reference + ' / ' + s.wwffReference : s.reference;
       const parkDisplay = s.wwffReference ? s.parkName : s.parkName;
 
-      // Source badge cell
+      // Source badge cell — main.js dedupes the same activator+freq across
+      // POTA/SOTA/LLOTA/WWFF/CW/DX into one row, so render every source that
+      // reported it. The first entry is the highest-priority source (the row's
+      // "primary" — drives row color elsewhere), the rest are shown as
+      // smaller follow-on badges.
       const sourceTd = document.createElement('td');
       sourceTd.setAttribute('data-col', 'source');
-      const sourceBadge = document.createElement('span');
-      sourceBadge.className = 'source-badge source-badge-' + (s.source || 'pota');
-      sourceBadge.textContent = (s.source === 'cwspots' && s.cwClub && s.cwClub !== 'CW') ? s.cwClub : (SOURCE_LABELS[s.source] || s.source || '');
-      sourceTd.appendChild(sourceBadge);
+      const srcList = (Array.isArray(s.sources) && s.sources.length > 0) ? s.sources : [s.source];
+      srcList.forEach((src, i) => {
+        const badge = document.createElement('span');
+        badge.className = 'source-badge source-badge-' + (src || 'pota') + (i > 0 ? ' source-badge-secondary' : '');
+        badge.textContent = (src === 'cwspots' && s.cwClub && s.cwClub !== 'CW') ? s.cwClub : (SOURCE_LABELS[src] || src || '');
+        sourceTd.appendChild(badge);
+      });
       cellMap.set('source', sourceTd);
 
       const cells = [
@@ -6091,6 +7412,12 @@ function render() {
         cellMap.set(cell.col, td);
       }
 
+      // Attach the spot-history ⓘ to the Reference cell now that it exists.
+      if (histBtn) {
+        const refCell = cellMap.get('reference');
+        if (refCell) refCell.appendChild(histBtn);
+      }
+
       // Skip button cell
       const skipTd = document.createElement('td');
       skipTd.className = 'skip-cell';
@@ -6113,6 +7440,41 @@ function render() {
       skipTd.appendChild(skipButton);
       cellMap.set('skip', skipTd);
 
+      // Hide button cell — one-click band-scoped hide. Auto-lifts when the
+      // spot reappears on a different band (see isSpotHidden band check).
+      const hideTd = document.createElement('td');
+      hideTd.className = 'hide-cell';
+      hideTd.setAttribute('data-col', 'hide');
+      const isBandHidden = !!(s.band && hiddenSpots[s.callsign.toUpperCase()]
+        && hiddenSpots[s.callsign.toUpperCase()]['band:' + s.band]
+        && (hiddenSpots[s.callsign.toUpperCase()]['band:' + s.band] === Infinity
+          || hiddenSpots[s.callsign.toUpperCase()]['band:' + s.band] > Date.now()));
+      const hideButton = document.createElement('button');
+      hideButton.className = 'hide-btn' + (isBandHidden ? ' hidden-on' : '');
+      hideButton.textContent = isBandHidden ? 'Unhide' : 'Hide';
+      hideButton.title = isBandHidden
+        ? `Unhide ${s.callsign} on ${s.band || 'this band'}`
+        : `Hide ${s.callsign} on ${s.band || 'this band'} until they QSY to a different band`;
+      hideButton.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!s.band) return; // safety — nothing to key off
+        const callKey = s.callsign.toUpperCase();
+        const bandKey = 'band:' + s.band;
+        if (isBandHidden) {
+          // Drop just the band entry; leave any other scopes the user set
+          if (hiddenSpots[callKey]) {
+            delete hiddenSpots[callKey][bandKey];
+            if (Object.keys(hiddenSpots[callKey]).length === 0) delete hiddenSpots[callKey];
+            saveHiddenSpots();
+          }
+        } else {
+          hideSpotEntry(callKey, bandKey, Infinity);
+        }
+        render();
+      });
+      hideTd.appendChild(hideButton);
+      cellMap.set('hide', hideTd);
+
       // Append cells in user-configured column order
       for (const col of colOrder) {
         const td = cellMap.get(col);
@@ -6126,6 +7488,23 @@ function render() {
     if (scanning) {
       const highlighted = tbody.querySelector('.scan-highlight');
       if (highlighted) highlighted.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    }
+    // Tuned-spot keep-in-view: if the user has a pinned spot and a render
+    // would have pushed it off-screen (new spots arriving + sort reflow),
+    // pull it back to center. Only fires when the row is actually
+    // off-screen so we don't fight a user who's scrolling around to look
+    // at other spots. (N5SKT request — second half of "keep it centered".)
+    if (!scanning && lastTunedSpot) {
+      const tunedRow = tbody.querySelector('tr.on-freq');
+      if (tunedRow) {
+        const scroller = tbody.parentElement;
+        if (scroller) {
+          const rRect = tunedRow.getBoundingClientRect();
+          const sRect = scroller.getBoundingClientRect();
+          const offscreen = rRect.bottom <= sRect.top || rRect.top >= sRect.bottom;
+          if (offscreen) tunedRow.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        }
+      }
     }
 
     // Update sort indicators
@@ -6167,7 +7546,7 @@ function formatAge(isoStr) {
 // --- QSO Logging ---
 const CW_DIGI_MODES_SET = new Set(['CW', 'FT8', 'FT4', 'FT2', 'RTTY', 'DIGI', 'JS8', 'PSK31', 'PSK']);
 
-// Band lookup for ADIF (frequency in kHz → band string)
+// Band lookup for ADIF (frequency in kHz -> band string)
 const BAND_RANGES = [
   [1800, 2000, '160m'], [3500, 4000, '80m'], [5330, 5410, '60m'],
   [7000, 7300, '40m'], [10100, 10150, '30m'], [14000, 14350, '20m'],
@@ -6186,13 +7565,16 @@ function freqKhzToBand(khz) {
 
 let currentLogSpot = null;
 
-/** Parse comma-separated park refs from the reference input.
+/** Parse comma-separated refs from a specific program's input.
  *  Auto-prepends POTA country prefix for bare numbers based on callsign.
- *  Returns { primary, additional } where additional is the 2nd+ refs. */
-function parseRefParks(callsign) {
-  const raw = logRefInput.value.trim().toUpperCase();
+ *  Returns { primary, additional } where additional is the 2nd+ refs.
+ *  Per-program version — multi-type spots have one of these per active type. */
+function parseRefParksFor(type, callsign) {
+  const input = logRefInputs[type];
+  if (!input) return { primary: '', additional: [] };
+  const raw = input.value.trim().toUpperCase();
   let refs = raw.split(',').map(r => r.trim()).filter(Boolean);
-  if (logSelectedType === 'pota') {
+  if (type === 'pota') {
     refs = refs.map(r => autoPotaPrefix(r, callsign));
   }
   return { primary: refs[0] || '', additional: refs.slice(1) };
@@ -6205,13 +7587,25 @@ function openLogPopup(spot) {
   logOpName.value = logQrz ? [cleanQrzName(logQrz.nickname) || cleanQrzName(logQrz.fname), cleanQrzName(logQrz.name)].filter(Boolean).join(' ') : '';
   logFrequency.value = parseFloat(spot.frequency).toFixed(1);
 
-  // Set mode dropdown
-  const mode = (spot.mode || '').toUpperCase();
+  // Set mode dropdown. Map common radio CAT mode names to the dropdown's
+  // ADIF-style options — without this, modes coming straight from CAT (e.g.
+  // PKTUSB/DIGU when running FT8) didn't match any option and silently
+  // fell back to SSB, which was the bug KD2TJU reported on the VFO popout
+  // LOG button after we started using radioMode there.
+  const rawMode = (spot.mode || '').toUpperCase();
+  const modeAliases = {
+    PKTUSB: 'FT8', PKTLSB: 'FT8', DIGU: 'FT8', DIGL: 'FT8',
+    DATA: 'FT8', DATAU: 'FT8', DATAL: 'FT8',
+    'USB-D': 'FT8', 'LSB-D': 'FT8',
+    SSB: 'SSB', // explicit so we don't lose it
+  };
+  let mode = rawMode;
+  if (modeAliases[mode]) mode = modeAliases[mode];
   const modeOption = logMode.querySelector(`option[value="${mode}"]`);
   if (modeOption) {
     logMode.value = mode;
-  } else if (mode === 'USB' || mode === 'LSB') {
-    logMode.value = mode;
+  } else if (rawMode === 'USB' || rawMode === 'LSB') {
+    logMode.value = rawMode;
   } else {
     logMode.value = 'SSB';
   }
@@ -6221,8 +7615,9 @@ function openLogPopup(spot) {
   logDate.value = now.toISOString().slice(0, 10);
   logTime.value = now.toISOString().slice(11, 16);
 
-  // Pre-fill power: use last-entered value if set, otherwise CAT reading, otherwise default
-  logPower.value = lastLogPower > 0 ? lastLogPower : (radioPower > 0 ? radioPower : (defaultPower || 100));
+  // Pre-fill power: prefer the live CAT reading (matches the TX Power slider),
+  // fall back to the user's last-entered value, then the settings default.
+  logPower.value = radioPower > 0 ? radioPower : (lastLogPower > 0 ? lastLogPower : (defaultPower || 100));
 
   // Pre-fill RST based on mode
   const isCwDigi = CW_DIGI_MODES_SET.has(mode);
@@ -6235,16 +7630,43 @@ function openLogPopup(spot) {
   if (n1mmSentEl) n1mmSentEl.maxLength = rstMaxLen;
   if (n1mmRcvdEl) n1mmRcvdEl.maxLength = rstMaxLen;
 
-  // Type picker: map spot source to chip type
+  // Type picker: detect EVERY OTA program the spot is tagged with and
+  // activate them all simultaneously. Multi-type spots (POTA + SOTA on
+  // the same activator) show all relevant program rows visible by
+  // default — Casey decision #3, no expand-click required.
   const sourceToType = { pota: 'pota', sota: 'sota', wwff: 'wwff', llota: 'llota', dxc: 'dx' };
-  const mappedType = sourceToType[spot.source] || '';
-  // Pre-fill reference before selectLogType so respot can see it
-  logRefInput.value = spot.reference || '';
-  logRefName.textContent = spot.parkName || '';
-  if (spot.wwffReference) {
-    logRefName.textContent += (logRefName.textContent ? '\n' : '') + 'WWFF: ' + spot.wwffReference + (spot.wwffParkName ? ' — ' + spot.wwffParkName : '');
+  const mappedPrimary = sourceToType[spot.source] || '';
+
+  // Reset state, then activate each detected type. The chip-state logic
+  // pulls refs from spot.<type>Reference + spot.parkName.
+  logActiveTypes.clear();
+  logDxActive = false;
+  LOG_OTA_TYPES.forEach(t => { logRefInputs[t].value = ''; logRefNames[t].textContent = ''; });
+
+  if (mappedPrimary === 'dx') {
+    logDxActive = true;
+  } else if (mappedPrimary && LOG_OTA_TYPES.includes(mappedPrimary)) {
+    // Activate primary type and seed it with the spot's primary reference.
+    logActiveTypes.add(mappedPrimary);
+    logRefInputs[mappedPrimary].value = spot.reference || '';
+    logRefNames[mappedPrimary].textContent = spot.parkName || '';
   }
-  selectLogType(mappedType);
+  // Activate every secondary program the dedup tagged. Each secondary
+  // ref/name lives on spot.<type>Reference / spot.<type>ParkName and was
+  // populated by the cross-source merge in main.js.
+  for (const t of LOG_OTA_TYPES) {
+    if (t === mappedPrimary) continue;
+    const refField = t + 'Reference';
+    const nameField = t + 'ParkName';
+    if (spot[refField]) {
+      logActiveTypes.add(t);
+      logRefInputs[t].value = spot[refField];
+      logRefNames[t].textContent = spot[nameField] || '';
+    }
+  }
+
+  refreshLogTypeChips();
+  updateLogRespot();
 
   logComment.value = '';
 
@@ -6369,25 +7791,46 @@ logSaveBtn.addEventListener('click', async () => {
   const timeOn = time.replace(':', '');     // HHMM
   const band = freqKhzToBand(frequency);
 
-  // Determine SIG/SIG_INFO from type picker + reference input
-  // Supports comma-separated refs for two-fer/three-fer (e.g. US-1234, US-5678)
-  let sig = '';
-  let sigInfo = '';
-  let potaRef = '';
-  let sotaRef = '';
-  let wwffRef = '';
-  const { primary: typedRef, additional: addlParks } = parseRefParks(callsign);
-  if (logSelectedType && typedRef) {
-    if (logSelectedType === 'pota') { sig = 'POTA'; potaRef = typedRef; }
-    else if (logSelectedType === 'sota') { sig = 'SOTA'; sotaRef = typedRef; }
-    else if (logSelectedType === 'wwff') { sig = 'WWFF'; wwffRef = typedRef; }
-    else if (logSelectedType === 'llota') sig = 'LLOTA';
-    sigInfo = typedRef;
+  // Read all per-program inputs. Each can be empty, single, or
+  // comma-separated for n-fer of that type.
+  const parsedByType = {};
+  for (const t of LOG_OTA_TYPES) {
+    if (logActiveTypes.has(t)) {
+      parsedByType[t] = parseRefParksFor(t, callsign);
+    }
   }
-  // Dual-park: POTA spot that's also a WWFF park
-  if (currentLogSpot && currentLogSpot.wwffReference) {
-    wwffRef = currentLogSpot.wwffReference;
+  // Determine primary SIG/SIG_INFO by hard-coded priority order
+  // (POTA > SOTA > WWFF > LLOTA — Casey decision #1). The primary type
+  // also drives the n-fer record loop: one ADIF record per primary ref,
+  // each carrying secondary _REF fields with comma-joined additional
+  // values from the other active programs.
+  const SIG_BY_TYPE = { pota: 'POTA', sota: 'SOTA', wwff: 'WWFF', llota: 'LLOTA' };
+  let primaryType = '';
+  for (const t of LOG_OTA_TYPES) {
+    if (parsedByType[t] && parsedByType[t].primary) { primaryType = t; break; }
   }
+  let sig = primaryType ? SIG_BY_TYPE[primaryType] : '';
+  let sigInfo = primaryType ? parsedByType[primaryType].primary : '';
+  // Per-program primary refs (first ref in each comma-list)
+  let potaRef  = parsedByType.pota  ? parsedByType.pota.primary  : '';
+  let sotaRef  = parsedByType.sota  ? parsedByType.sota.primary  : '';
+  let wwffRef  = parsedByType.wwff  ? parsedByType.wwff.primary  : '';
+  let llotaRef = parsedByType.llota ? parsedByType.llota.primary : '';
+  // The primary type's additional refs (for the n-fer loop below).
+  const addlParks = primaryType && parsedByType[primaryType] ? parsedByType[primaryType].additional : [];
+  // Secondary types' additional refs get joined into the _REF fields
+  // alongside their primary, so e.g. a POTA-primary 1-fer + 2 WWFF refs
+  // produces WWFF_REF=KFF-1234,KFF-5678 on every POTA record.
+  function joinRefs(type) {
+    if (!parsedByType[type]) return '';
+    const all = [parsedByType[type].primary, ...parsedByType[type].additional].filter(Boolean);
+    return all.join(',');
+  }
+  // Override single-ref fields with comma-joined when secondary type has n-fer.
+  if (primaryType !== 'pota'  && parsedByType.pota)  potaRef  = joinRefs('pota');
+  if (primaryType !== 'sota'  && parsedByType.sota)  sotaRef  = joinRefs('sota');
+  if (primaryType !== 'wwff'  && parsedByType.wwff)  wwffRef  = joinRefs('wwff');
+  if (primaryType !== 'llota' && parsedByType.llota) llotaRef = joinRefs('llota');
 
   // Re-spot state from stored targets
   const respotCheckbox = document.getElementById('log-respot');
@@ -6399,21 +7842,21 @@ logSaveBtn.addEventListener('click', async () => {
   const wantsLlotaRespot = respotCheckbox.checked && logTargets.includes('llota');
   const wantsDxcRespot = respotCheckbox.checked && logTargets.includes('dxc');
 
-  // Persist re-spot preference and template
+  // Persist the re-spot toggle preference. The comment text itself
+  // is one-shot — template lives in Settings → Spots. (Earlier
+  // builds saved the user's per-spot edit as the new template,
+  // which surprised users who'd typed something situational like
+  // "QRT" into a single re-spot and then watched it stick.)
   if (!respotSection.classList.contains('hidden')) {
     respotDefault = respotCheckbox.checked;
-    const tmplText = respotComment.value.trim();
-    if (logTargets.includes('dxc')) {
-      dxRespotTemplate = tmplText || dxRespotTemplate;
-      window.api.saveSettings({ respotDefault: respotCheckbox.checked, dxRespotTemplate });
-    } else {
-      respotTemplate = tmplText || respotTemplate;
-      window.api.saveSettings({ respotDefault: respotCheckbox.checked, respotTemplate });
-    }
+    window.api.saveSettings({ respotDefault: respotCheckbox.checked });
   }
 
-  // Determine WWFF reference for respot
-  const respotWwffRef = (currentLogSpot && currentLogSpot.wwffReference) ? currentLogSpot.wwffReference : (logSelectedType === 'wwff' ? typedRef : '');
+  // Determine WWFF reference for respot — first WWFF ref from the
+  // user's input wins, fall back to the original spot's WWFF ref.
+  const respotWwffRef = (parsedByType.wwff && parsedByType.wwff.primary)
+    ? parsedByType.wwff.primary
+    : ((currentLogSpot && currentLogSpot.wwffReference) ? currentLogSpot.wwffReference : '');
   // Resolve {op_firstname} from QRZ data for the primary callsign; fall back to "OM"
   const primaryCall = callsigns[0] || '';
   const primaryQrz = qrzData.get(primaryCall.split('/')[0]);
@@ -6464,6 +7907,7 @@ logSaveBtn.addEventListener('click', async () => {
         potaRef,
         sotaRef,
         wwffRef,
+        llotaRef,
         name: logQrzInfo ? [cleanQrzName(logQrzInfo.nickname) || cleanQrzName(logQrzInfo.fname), cleanQrzName(logQrzInfo.name)].filter(Boolean).join(' ') : '',
         // For park/summit activators, use park location instead of QRZ home QTH
         // For POTA activators, use the park's state/grid instead of QRZ home QTH
@@ -6472,8 +7916,10 @@ logSaveBtn.addEventListener('click', async () => {
         gridsquare: parkLocGrid || (logQrzInfo ? logQrzInfo.grid : ''),
         country: logQrzInfo ? logQrzInfo.country : '',
         comment: commentBase,
-        // Include activation context if activator mode is running
-        ...(appMode === 'activator' && activationActive && activatorParkRefs.length > 0
+        // Include activation context whenever an activation is running —
+        // see the banner-logger comment above (Dean/Bob report). Gate is
+        // activationActive only, not appMode.
+        ...(activationActive && activatorParkRefs.length > 0
           ? { mySig: 'POTA', mySigInfo: activatorParkRefs[0].ref }
           : {}),
         // Only respot on the first callsign
@@ -6481,7 +7927,7 @@ logSaveBtn.addEventListener('click', async () => {
         wwffRespot: ci === 0 && wantsWwffRespot,
         wwffReference: ci === 0 && wantsWwffRespot ? respotWwffRef : '',
         llotaRespot: ci === 0 && wantsLlotaRespot,
-        llotaReference: ci === 0 && wantsLlotaRespot && logSelectedType === 'llota' ? typedRef : '',
+        llotaReference: ci === 0 && wantsLlotaRespot && parsedByType.llota ? parsedByType.llota.primary : '',
         dxcRespot: ci === 0 && wantsDxcRespot,
         respotComment: ci === 0 && (wantsRespot || wantsWwffRespot || wantsLlotaRespot || wantsDxcRespot) ? commentText : '',
       };
@@ -6496,7 +7942,9 @@ logSaveBtn.addEventListener('click', async () => {
           ...qsoData,
           sigInfo: addlRef,
           potaRef: sig === 'POTA' ? addlRef : qsoData.potaRef,
+          sotaRef: sig === 'SOTA' ? addlRef : qsoData.sotaRef,
           wwffRef: sig === 'WWFF' ? addlRef : qsoData.wwffRef,
+          llotaRef: sig === 'LLOTA' ? addlRef : qsoData.llotaRef,
           comment: addlComment,
           respot: false,
           wwffRespot: false,
@@ -6514,8 +7962,9 @@ logSaveBtn.addEventListener('click', async () => {
     const displayCalls = callsigns.join(', ');
     if (lastResult && lastResult.success) {
       logDialog.close();
-      // If in activator mode, add to activation log so it shows immediately
-      if (appMode === 'activator' && activationActive && activatorParkRefs.length > 0) {
+      // If an activation is running (regardless of UI mode), append to the
+      // activator contacts list so the live activation log stays complete.
+      if (activationActive && activatorParkRefs.length > 0) {
         for (const cs of callsigns) {
           const contact = {
             callsign: cs,
@@ -6598,6 +8047,68 @@ function showLogToast(message, opts) {
   }
 }
 
+// --- External ATU tune progress modal ---
+// Shown while POTACAT emits a low-power CW carrier for an RF-sensing tuner
+// (LDG Z-100plus, MFJ, etc.). Stop button aborts the TX cycle early.
+(function setupExternalAtuModal() {
+  let modal = null;
+  let countdownTimer = null;
+  window.api.onExternalAtuStart(({ seconds }) => {
+    if (modal) modal.remove();
+    modal = document.createElement('div');
+    modal.id = 'external-atu-modal';
+    modal.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);z-index:10000;display:flex;align-items:center;justify-content:center;';
+    const card = document.createElement('div');
+    card.style.cssText = 'background:var(--bg-header,#16213e);color:#fff;padding:24px 28px;border-radius:8px;max-width:340px;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,0.5);';
+    let remaining = seconds;
+    card.innerHTML = [
+      '<div style="font-size:28px;margin-bottom:10px;">📡</div>',
+      '<div style="font-size:15px;font-weight:700;margin-bottom:8px;">Tuning external ATU</div>',
+      '<div id="ext-atu-countdown" style="font-size:28px;font-family:monospace;margin-bottom:6px;color:#e94560;">' + remaining.toFixed(1) + 's</div>',
+      '<div style="font-size:12px;color:#ccc;margin-bottom:16px;">Low-power CW carrier out — the tuner\'s relays will click as it matches.</div>',
+      '<button type="button" id="ext-atu-stop" style="padding:8px 18px;background:#c24150;color:#fff;border:none;border-radius:4px;font-weight:700;cursor:pointer;">Stop</button>',
+    ].join('');
+    modal.appendChild(card);
+    document.body.appendChild(modal);
+    card.querySelector('#ext-atu-stop').addEventListener('click', () => window.api.externalAtuCancel());
+    const tick = 0.1;
+    countdownTimer = setInterval(() => {
+      remaining -= tick;
+      const el = document.getElementById('ext-atu-countdown');
+      if (el) el.textContent = Math.max(0, remaining).toFixed(1) + 's';
+      if (remaining <= 0) { clearInterval(countdownTimer); countdownTimer = null; }
+    }, tick * 1000);
+  });
+  window.api.onExternalAtuComplete(() => {
+    if (countdownTimer) { clearInterval(countdownTimer); countdownTimer = null; }
+    if (modal) { modal.remove(); modal = null; }
+  });
+})();
+
+// --- SmartSDR API unreachable banner ---
+// Fires once after the SmartSDR client gives up retrying (3 failed attempts).
+// Common cause: user configured Flex Radio but left "SmartSDR API Host" blank,
+// so POTACAT tried 127.0.0.1:4992 instead of the radio's actual IP.
+window.api.onSmartSdrUnreachable(({ host, hint }) => {
+  let b = document.getElementById('smartsdr-banner');
+  if (!b) {
+    b = document.createElement('div');
+    b.id = 'smartsdr-banner';
+    b.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#c24150;color:#fff;padding:10px 16px;font-size:13px;z-index:10000;display:flex;align-items:center;gap:12px;box-shadow:0 2px 8px rgba(0,0,0,0.4);';
+    document.body.appendChild(b);
+  }
+  b.innerHTML = `
+    <strong>SmartSDR API unreachable at ${host}:4992.</strong>
+    <span style="flex:1">${hint} Retries paused — save the Rig settings to try again.</span>
+    <button type="button" id="smartsdr-banner-settings" style="background:#fff;color:#c24150;border:none;padding:4px 10px;border-radius:3px;font-weight:600;cursor:pointer;font-size:12px;">Open Rig Settings</button>
+    <button type="button" id="smartsdr-banner-close" style="background:transparent;color:#fff;border:1px solid #fff;padding:3px 8px;border-radius:3px;cursor:pointer;font-size:12px;" aria-label="Dismiss">&times;</button>`;
+  b.querySelector('#smartsdr-banner-close').onclick = () => b.remove();
+  b.querySelector('#smartsdr-banner-settings').onclick = () => {
+    b.remove();
+    openSettingsDialog('radio');
+  };
+});
+
 // --- VFO Lock: tune-blocked toast ---
 window.api.onTuneBlocked((msg) => {
   let t = document.getElementById('tune-blocked-toast');
@@ -6617,6 +8128,97 @@ window.api.onTuneBlocked((msg) => {
 const QSO_MILESTONES = [10, 25, 50, 100, 150, 200, 250, 500];
 const celebratedMilestones = new Set();
 let lastKnownDailyQsoCount = 0;
+
+// --- Spot history popover -------------------------------------------------
+// Anchored popover next to the row's ⓘ icon. Fetches recent prior spots for
+// the callsign + reference and lists time / spotter / freq+mode / comments.
+let _spotHistoryEl = null;
+function _hideSpotHistory() {
+  if (_spotHistoryEl) { _spotHistoryEl.remove(); _spotHistoryEl = null; }
+}
+document.addEventListener('click', (e) => {
+  if (!_spotHistoryEl) return;
+  if (_spotHistoryEl.contains(e.target)) return;
+  if (e.target.classList && e.target.classList.contains('spot-history-btn')) return;
+  _hideSpotHistory();
+}, true);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') _hideSpotHistory(); });
+
+function _fmtSpotAgo(iso) {
+  if (!iso) return '';
+  const t = Date.parse(iso.endsWith('Z') ? iso : iso + 'Z');
+  if (isNaN(t)) return '';
+  const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
+  if (sec < 60) return sec + 's ago';
+  if (sec < 3600) return Math.floor(sec / 60) + 'm ago';
+  if (sec < 86400) return Math.floor(sec / 3600) + 'h ' + Math.floor((sec % 3600) / 60) + 'm ago';
+  return Math.floor(sec / 86400) + 'd ago';
+}
+
+async function showSpotHistoryPopover(anchorEl, { source, callsign, reference, activationCount }) {
+  _hideSpotHistory();
+  const pop = document.createElement('div');
+  pop.className = 'spot-history-popover';
+  pop.innerHTML = `<div class="sh-header">
+      <strong>${callsign}</strong>${reference ? ' · <span class="sh-ref">' + reference + '</span>' : ''}
+      <span class="sh-source">${(source || '').toUpperCase()}</span>
+    </div>
+    <div class="sh-body"><div class="sh-loading">Loading\u2026</div></div>`;
+  document.body.appendChild(pop);
+  _spotHistoryEl = pop;
+
+  // Position near the icon, kept on screen
+  const rect = anchorEl.getBoundingClientRect();
+  pop.style.left = Math.min(rect.left, window.innerWidth - 380) + 'px';
+  pop.style.top = Math.min(rect.bottom + 4, window.innerHeight - 280) + 'px';
+
+  let res;
+  try {
+    res = await window.api.potaSpotHistory({ source, callsign, reference });
+  } catch (err) {
+    res = { ok: false, error: err.message || String(err), entries: [] };
+  }
+  if (!_spotHistoryEl) return; // user closed it while we waited
+  const body = pop.querySelector('.sh-body');
+  if (!res || !res.ok) {
+    body.innerHTML = '<div class="sh-empty">' + (res && res.error ? esc(res.error) : 'Failed to load history') + '</div>';
+    return;
+  }
+  const entries = res.entries || [];
+  // For POTA the spot's `count` field is the total spots reported on pota.app
+  // for this activation. Surface it so the user knows there's history that
+  // exists upstream even when our local rolling buffer is sparse (e.g.
+  // POTACAT just started — the buffer fills in as new polls arrive).
+  const summary = activationCount != null && activationCount > 0
+    ? '<div class="sh-summary">' + activationCount + ' spot' + (activationCount === 1 ? '' : 's') +
+      ' on pota.app for this activation · ' + entries.length + ' captured locally</div>'
+    : '';
+  if (entries.length === 0) {
+    body.innerHTML = summary +
+      '<div class="sh-empty">No prior spots captured yet — local history fills in as new spots arrive.</div>';
+    return;
+  }
+  // Render entries — newest first. POTA returns spotTime ISO; DXC/RBN
+  // entries we built locally also carry spotTime.
+  body.innerHTML = summary;
+  for (const e of entries) {
+    const row = document.createElement('div');
+    row.className = 'sh-row';
+    const spotter = e.spotter || e.de || '';
+    const freq = e.frequency != null ? parseFloat(e.frequency).toFixed(1) : '';
+    const mode = e.mode || '';
+    const comments = e.comments || e.comment || '';
+    row.innerHTML = `
+      <div class="sh-row-line1">
+        <span class="sh-time">${esc(_fmtSpotAgo(e.spotTime))}</span>
+        <span class="sh-spotter">${esc(spotter)}</span>
+        <span class="sh-fm">${esc(freq)}${mode ? ' · ' + esc(mode) : ''}</span>
+      </div>
+      ${comments ? '<div class="sh-comments">' + esc(comments) + '</div>' : ''}
+    `;
+    body.appendChild(row);
+  }
+}
 
 function showCatCelebration(message) {
   const existing = document.querySelector('.cat-celebration');
@@ -6699,6 +8301,7 @@ function syncSpotsPanel() {
   spotsSota.checked = enableSota;
   spotsWwff.checked = enableWwff;
   spotsLlota.checked = enableLlota;
+  if (spotsTiles) spotsTiles.checked = enableTiles;
   spotsCluster.checked = enableCluster;
   spotsCwSpots.checked = enableCwSpots;
   spotsRbn.checked = enableRbn;
@@ -6706,6 +8309,9 @@ function syncSpotsPanel() {
   spotsDxe.checked = enableDxe;
   spotsHideWorked.checked = hideWorked;
   spotsHideParks.checked = hideWorkedParks;
+  spotsHideCallRef.checked = hideWorkedCallRef;
+  spotsPrioritizeNew.checked = prioritizeNewParks;
+  spotsStrictAtno.checked = strictAtno;
   spotsHideOob.checked = hideOutOfBand;
   spotsHideQrt.checked = hideQrt;
   spotsShowHidden.checked = showHiddenSpots;
@@ -6715,6 +8321,13 @@ function syncSpotsPanel() {
   spotsHiddenCount.classList.toggle('hidden', hCount === 0);
   spotsDxcc.checked = enableDxcc;
   spotsHideParksLabel.classList.toggle('hidden', workedParksSet.size === 0);
+  spotsPrioritizeNewLabel.classList.toggle('hidden', workedParksSet.size === 0);
+  // Strict ATNO is only meaningful when the POTA hunter CSV is loaded —
+  // without it there's nothing to compare against.
+  spotsStrictAtnoLabel.classList.toggle('hidden', creditedParksSet.size === 0);
+  // Strict CALL+REF filter only makes sense once the user has logged QSOs;
+  // hide the toggle entirely when there's nothing in the worked-QSO map.
+  spotsHideCallRefLabel.classList.toggle('hidden', workedQsos.size === 0);
 }
 
 document.querySelector('.spots-dropdown-panel').addEventListener('click', (e) => e.stopPropagation());
@@ -6724,6 +8337,7 @@ document.querySelector('.spots-dropdown-panel').addEventListener('change', async
   enableSota = spotsSota.checked;
   enableWwff = spotsWwff.checked;
   enableLlota = spotsLlota.checked;
+  enableTiles = spotsTiles ? spotsTiles.checked : enableTiles;
   enableCluster = spotsCluster.checked;
   enableCwSpots = spotsCwSpots.checked;
   enableRbn = spotsRbn.checked;
@@ -6748,6 +8362,9 @@ document.querySelector('.spots-dropdown-panel').addEventListener('change', async
   }
   hideWorked = spotsHideWorked.checked;
   hideWorkedParks = spotsHideParks.checked;
+  hideWorkedCallRef = spotsHideCallRef.checked;
+  prioritizeNewParks = spotsPrioritizeNew.checked;
+  strictAtno = spotsStrictAtno.checked;
   hideOutOfBand = spotsHideOob.checked;
   hideQrt = spotsHideQrt.checked;
   showHiddenSpots = spotsShowHidden.checked;
@@ -6758,6 +8375,7 @@ document.querySelector('.spots-dropdown-panel').addEventListener('change', async
   setEnableSota.checked = enableSota;
   setEnableWwff.checked = enableWwff;
   setEnableLlota.checked = enableLlota;
+  if (setEnableTiles) setEnableTiles.checked = enableTiles;
   setEnableCluster.checked = enableCluster;
   setEnableCwSpots.checked = enableCwSpots;
   setEnableRbn.checked = enableRbn;
@@ -6774,9 +8392,9 @@ document.querySelector('.spots-dropdown-panel').addEventListener('change', async
 
   // Save and let main process handle connect/disconnect
   await window.api.saveSettings({
-    enablePota, enableSota, enableWwff, enableLlota,
+    enablePota, enableSota, enableWwff, enableLlota, enableTiles,
     enableCluster, enableCwSpots, enableRbn, enablePskr, enableDxe,
-    hideWorked, hideWorkedParks, hideOutOfBand,
+    hideWorked, hideWorkedParks, hideWorkedCallRef, prioritizeNewParks, strictAtno, hideOutOfBand,
     enableDxcc,
   });
 
@@ -6905,11 +8523,16 @@ quickLightMode.addEventListener('change', async () => {
   setLightMode.checked = light;
   if (popoutOpen) window.api.sendPopoutTheme(light ? 'light' : 'dark');
   if (qsoPopoutOpen) window.api.sendQsoPopoutTheme(light ? 'light' : 'dark');
+  window.api.logPopoutTheme(light ? 'light' : 'dark');
+  if (window.api.pairPopoutTheme) window.api.pairPopoutTheme(light ? 'light' : 'dark');
   if (actmapPopoutOpen) window.api.actmapPopoutTheme(light ? 'light' : 'dark');
   if (spotsPopoutOpen) window.api.sendSpotsPopoutTheme(light ? 'light' : 'dark');
   if (clusterPopoutOpen) window.api.sendClusterPopoutTheme(light ? 'light' : 'dark');
   if (jtcatPopoutOpen) window.api.jtcatPopoutTheme(light ? 'light' : 'dark');
+  window.api.sstvPopoutTheme(light ? 'light' : 'dark');
   window.api.vfoPopoutTheme(light ? 'light' : 'dark');
+  if (window.api.conditionsPopoutTheme) window.api.conditionsPopoutTheme(light ? 'light' : 'dark');
+  window.api.sendBandspreadPopoutTheme(light ? 'light' : 'dark');
   await window.api.saveSettings({ lightMode: light });
 });
 
@@ -6930,10 +8553,49 @@ quickHideWorkedParks.addEventListener('change', async () => {
   await window.api.saveSettings({ hideWorkedParks });
 });
 
+// TX EQ — live update on every change so the user can A/B presets while
+// transmitting without reopening Settings. setTxEq persists to settings
+// AND pushes the new config to the audio bridge in one IPC.
+if (setTxEqEnabled) {
+  setTxEqEnabled.addEventListener('change', () => {
+    if (setTxEqPresetRow) setTxEqPresetRow.style.opacity = setTxEqEnabled.checked ? '1' : '0.5';
+    window.api.setTxEq({
+      enabled: setTxEqEnabled.checked,
+      preset:  setTxEqPreset ? setTxEqPreset.value : 'ragchew',
+    });
+  });
+}
+if (setTxEqPreset) {
+  setTxEqPreset.addEventListener('change', () => {
+    window.api.setTxEq({
+      enabled: setTxEqEnabled ? setTxEqEnabled.checked : false,
+      preset:  setTxEqPreset.value,
+    });
+  });
+}
+// Keep Settings dropdown synced when EQ state changes elsewhere (VFO
+// popout, iOS WS, etc.) so reopening Settings always shows truth.
+if (window.api.onTxEqUpdate) {
+  window.api.onTxEqUpdate((eq) => {
+    if (!eq) return;
+    if (setTxEqEnabled && typeof eq.enabled === 'boolean' && setTxEqEnabled.checked !== eq.enabled) {
+      setTxEqEnabled.checked = eq.enabled;
+      if (setTxEqPresetRow) setTxEqPresetRow.style.opacity = eq.enabled ? '1' : '0.5';
+    }
+    if (setTxEqPreset && typeof eq.preset === 'string' && setTxEqPreset.value !== eq.preset) {
+      setTxEqPreset.value = eq.preset;
+    }
+  });
+}
+
 // S-Meter / SWR quick toggle
 quickShowMeter.addEventListener('change', () => {
   meterBoxVisible = quickShowMeter.checked;
   localStorage.setItem('meterBoxVisible', meterBoxVisible);
+  // Mirror to settings.json — localStorage can be reset across app updates
+  // (Electron session partition), which made the checkbox spring back to
+  // enabled for users who disabled it. Reported by bjh 2026-04-23.
+  window.api.saveSettings({ showMeterBox: meterBoxVisible });
   meterBox.classList.toggle('hidden', !meterBoxVisible);
   document.getElementById('set-show-meter').checked = meterBoxVisible;
 });
@@ -6995,15 +8657,25 @@ async function refreshEchoCatInfo() {
 }
 
 async function populateQuickAudioDevices(restoreIn, restoreOut) {
+  // See populateRigAudioDevices() for rationale — getUserMedia failure must
+  // not prevent the enumerateDevices call or the dropdown will be stuck on
+  // "System Default" while every other app (WSJT-X etc.) sees the devices.
   try {
-    await navigator.mediaDevices.getUserMedia({ audio: true }).then(s => s.getTracks().forEach(t => t.stop()));
-    const devices = await navigator.mediaDevices.enumerateDevices();
+    const s = await navigator.mediaDevices.getUserMedia({ audio: true });
+    s.getTracks().forEach(t => t.stop());
+  } catch (e) {
+    console.warn('getUserMedia failed — device labels may be hidden:', e.message);
+  }
+  try {
+    const devices = await enumerateAudioDevicesAugmented();
     const inputs = devices.filter(d => d.kind === 'audioinput');
     const outputs = devices.filter(d => d.kind === 'audiooutput');
+    const optLabel = d => d.label || d.deviceId.slice(0, 12) + '…';
+    const optAttrs = d => d.isAlsaSeparator ? ' disabled' : '';
     quickAudioInput.innerHTML = '<option value="">System Default</option>' +
-      inputs.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId.slice(0, 20)}</option>`).join('');
+      inputs.map(d => `<option value="${d.deviceId}"${optAttrs(d)}>${optLabel(d)}</option>`).join('');
     quickAudioOutput.innerHTML = '<option value="">System Default</option>' +
-      outputs.map(d => `<option value="${d.deviceId}">${d.label || d.deviceId.slice(0, 20)}</option>`).join('');
+      outputs.map(d => `<option value="${d.deviceId}"${optAttrs(d)}>${optLabel(d)}</option>`).join('');
     if (restoreIn) quickAudioInput.value = restoreIn;
     if (restoreOut) quickAudioOutput.value = restoreOut;
   } catch (e) {
@@ -7173,14 +8845,22 @@ async function openSettingsDialog(tab) {
   setGrid.value = s.grid || '';
   setDistUnit.value = s.distUnit || 'mi';
   setMaxAge.value = s.maxAgeMin || 5;
+  setMaxDist.value = s.maxDist || 0;
+  setMaxDistUnit.textContent = (s.distUnit || 'mi') === 'km' ? 'km' : 'miles';
   setSotaMaxAge.value = s.sotaMaxAge || 30;
+  setDxcMaxAge.value = s.dxcMaxAge || 15;
   setRefreshInterval.value = s.refreshInterval || 30;
   setScanDwell.value = s.scanDwell || 7;
   setCwXit.value = s.cwXit || 0;
+  setCwXitShiftVfo.checked = !!s.cwXitShiftVfo;
   setCwFilter.value = s.cwFilterWidth || 0;
   setSsbFilter.value = s.ssbFilterWidth || 0;
   setDigitalFilter.value = s.digitalFilterWidth || 0;
   setWatchlist.value = s.watchlist || '';
+  if (setRespotTemplate) setRespotTemplate.value = s.respotTemplate || '';
+  if (setWwffRespotTemplate) setWwffRespotTemplate.value = s.wwffRespotTemplate || '';
+  if (setLlotaRespotTemplate) setLlotaRespotTemplate.value = s.llotaRespotTemplate || '';
+  if (setDxRespotTemplate) setDxRespotTemplate.value = s.dxRespotTemplate || '';
   setNotifyPopup.checked = s.notifyPopup !== false;
   setNotifySound.checked = s.notifySound !== false;
   setNotifyTimeout.value = s.notifyTimeout || 10;
@@ -7218,6 +8898,7 @@ async function openSettingsDialog(tab) {
   setEnableSota.checked = s.enableSota === true;
   setEnableWwff.checked = s.enableWwff === true;
   setEnableLlota.checked = s.enableLlota === true;
+  if (setEnableTiles) setEnableTiles.checked = s.enableTiles !== false;
   setEnableQrz.checked = s.enableQrz === true;
   setQrzUsername.value = s.qrzUsername || '';
   setQrzPassword.value = s.qrzPassword || '';
@@ -7301,6 +8982,18 @@ async function openSettingsDialog(tab) {
   renderClusterNodeList(currentClusterNodes);
   setEnableClusterTerminal.checked = s.enableClusterTerminal === true;
   clusterTerminalBtn.classList.toggle('hidden', !s.enableClusterTerminal);
+  // Spotter origin filter — populate continent checkboxes + zone inputs.
+  // Default (no saved setting): all continents checked, no zone filters.
+  {
+    const saved = Array.isArray(s.clusterSpotterContinents) ? s.clusterSpotterContinents : null;
+    document.querySelectorAll('#set-cluster-spotter-continents input[data-spotter-cont]').forEach((cb) => {
+      cb.checked = !saved || saved.includes(cb.dataset.spotterCont);
+    });
+    const cqEl = document.getElementById('set-cluster-spotter-cq-zones');
+    if (cqEl) cqEl.value = s.clusterSpotterCqZones || '';
+    const ituEl = document.getElementById('set-cluster-spotter-itu-zones');
+    if (ituEl) ituEl.value = s.clusterSpotterItuZones || '';
+  }
   // Load net reminders
   currentNetReminders = Array.isArray(s.netReminders) ? JSON.parse(JSON.stringify(s.netReminders)) : [];
   renderNetList(currentNetReminders);
@@ -7336,9 +9029,22 @@ async function openSettingsDialog(tab) {
   setLogbookType.value = s.logbookType || '';
   setLogbookHost.value = s.logbookHost || '127.0.0.1';
   setLogbookPort.value = s.logbookPort || '';
+  setLog4omWsjtxBinary.checked = s.log4omWsjtxBinary === true;
   setWavelogUrl.value = s.wavelogUrl || '';
   setWavelogApiKey.value = s.wavelogApiKey || '';
   setWavelogStationId.value = s.wavelogStationId || '';
+  setExtraUdp.checked = s.extraUdpEnabled === true;
+  setExtraUdpHost.value = s.extraUdpHost || '127.0.0.1';
+  setExtraUdpPort.value = s.extraUdpPort || 2237;
+  setExtraUdpFormat.value = s.extraUdpFormat || 'wsjtx';
+  extraUdpConfig.classList.toggle('hidden', !setExtraUdp.checked);
+  if (setFt8br) {
+    setFt8br.checked = s.enableFt8br === true;
+    setFt8brHost.value = s.ft8brHost || '';
+    setFt8brPort.value = s.ft8brPort || 2237;
+    setFt8brComment.value = s.ft8brComment || '';
+    ft8brConfig.classList.toggle('hidden', !setFt8br.checked);
+  }
   loggingConfig.classList.toggle('hidden', !s.enableLogging);
   logbookConfig.classList.toggle('hidden', !s.sendToLogbook);
   updateLogbookPortConfig();
@@ -7346,6 +9052,15 @@ async function openSettingsDialog(tab) {
   setWcagMode.checked = s.wcagMode === true;
   setColorRows.checked = s.colorRows !== false; // default true
   setEnableSolar.checked = s.enableSolar === true;
+  // Reconcile meter-box visibility: settings.json is authoritative (durable
+  // across app updates). Fall back to localStorage only when settings.json
+  // has no value yet (fresh install / pre-fix version).
+  if (typeof s.showMeterBox === 'boolean') {
+    meterBoxVisible = s.showMeterBox;
+    localStorage.setItem('meterBoxVisible', meterBoxVisible);
+    quickShowMeter.checked = meterBoxVisible;
+    meterBox.classList.toggle('hidden', !meterBoxVisible);
+  }
   document.getElementById('set-show-meter').checked = meterBoxVisible;
   setEnableBandActivity.checked = s.enableBandActivity === true;
   setShowBearing.checked = s.showBearing === true;
@@ -7354,6 +9069,12 @@ async function openSettingsDialog(tab) {
   document.getElementById('set-split-orientation').value = s.splitOrientation || 'horizontal';
   setEnableDxcc.checked = s.enableDxcc === true;
   setEnableFreedv.checked = s.enableFreedv === true;
+  document.getElementById('set-freedv-use-data-mode').checked = s.freedvUseDataMode !== false; // default true
+  document.getElementById('set-freedv-force-sideband').value = s.freedvForceSideband || '';
+  document.getElementById('set-enable-auto-sstv').checked = s.enableAutoSstv === true;
+  document.getElementById('set-auto-sstv-min').value = s.autoSstvInactivityMin || 90;
+  document.getElementById('set-enable-idle-pause').checked = s.enableIdlePause !== false;
+  document.getElementById('set-idle-pause-min').value = s.idlePauseMin || 20;
   setSotaUpload.checked = s.sotaUpload === true;
   setSotaUsername.value = s.sotaUsername || '';
   setSotaPassword.value = s.sotaPassword || '';
@@ -7361,8 +9082,20 @@ async function openSettingsDialog(tab) {
   setPotaParksPath.value = s.potaParksPath || '';
   potaParksClearBtn.style.display = s.potaParksPath ? '' : 'none';
   setHideWorkedParks.checked = s.hideWorkedParks === true;
+  // Panadapter & Bandscope source-set: sync defaults true (matches today's
+  // behavior). Per-source picks default false (only consulted when sync is off).
+  setPanadapterSyncTable.checked = s.panadapterSyncTable !== false;
+  setPanadapterPota.checked      = s.panadapterPota === true;
+  setPanadapterSota.checked      = s.panadapterSota === true;
+  setPanadapterWwff.checked      = s.panadapterWwff === true;
+  setPanadapterLlota.checked     = s.panadapterLlota === true;
+  setPanadapterCluster.checked   = s.panadapterCluster === true;
+  setPanadapterRbn.checked       = s.panadapterRbn === true;
+  setPanadapterCwSpots.checked   = s.panadapterCwSpots === true;
+  setPanadapterPskr.checked      = s.panadapterPskr === true;
+  setPanadapterWsjtx.checked     = s.panadapterWsjtx === true;
+  updatePanadapterSourcesVisibility();
   setSmartSdrSpots.checked = s.smartSdrSpots === true;
-  setSmartSdrHost.value = s.smartSdrHost || '127.0.0.1';
   setSmartSdrMaxAge.value = s.smartSdrMaxAge != null ? s.smartSdrMaxAge : 15;
   setSmartSdrMaxSpots.value = s.smartSdrMaxSpots != null ? s.smartSdrMaxSpots : 0;
   smartSdrConfig.classList.toggle('hidden', !s.smartSdrSpots);
@@ -7419,6 +9152,9 @@ async function openSettingsDialog(tab) {
   remoteTokenRow.classList.toggle('hidden', !requireToken);
   setRemoteToken.value = s.remoteToken || '';
   setRemotePttTimeout.value = s.remotePttTimeout || 180;
+  if (setEchocatPairHost) setEchocatPairHost.value = s.echocatPairHost || '';
+  if (setEchocatTlsCertPath) setEchocatTlsCertPath.value = s.echocatTlsCertPath || '';
+  if (setEchocatTlsKeyPath) setEchocatTlsKeyPath.value = s.echocatTlsKeyPath || '';
   // Default SSB-over-DATA to ON for non-Flex rigs (prevents local mic bleed)
   if (s.ssbOverData != null) {
     setSsbOverData.checked = !!s.ssbOverData;
@@ -7430,6 +9166,18 @@ async function openSettingsDialog(tab) {
   }
   setRemoteCwEnabled.checked = !!s.remoteCwEnabled;
   setRemoteStun.checked = !!s.remoteStun;
+  if (setAudioSource) setAudioSource.value = (s.audioSource === 'smartsdr') ? 'smartsdr' : 'dax';
+  // TX EQ — load saved state into the Settings dialog. Live updates go
+  // through window.api.setTxEq() so toggling the checkbox / dropdown
+  // doesn't require reopening Settings or clicking Save.
+  if (setTxEqEnabled) {
+    setTxEqEnabled.checked = !!s.txEqEnabled;
+    if (setTxEqPresetRow) setTxEqPresetRow.style.opacity = s.txEqEnabled ? '1' : '0.5';
+  }
+  if (setTxEqPreset) {
+    const preset = (s.txEqPreset === 'pileup' || s.txEqPreset === 'dx') ? s.txEqPreset : 'ragchew';
+    setTxEqPreset.value = preset;
+  }
   // Populate CW Key Port datalist
   try {
     const cwPorts = await window.api.listPorts();
@@ -7520,11 +9268,18 @@ document.getElementById('settings-import').addEventListener('click', async () =>
 
 settingsSave.addEventListener('click', async () => {
   const watchlistRaw = setWatchlist.value.trim();
+  const respotTemplateVal = setRespotTemplate ? setRespotTemplate.value.trim() : '';
+  const wwffRespotTemplateVal = setWwffRespotTemplate ? setWwffRespotTemplate.value.trim() : '';
+  const llotaRespotTemplateVal = setLlotaRespotTemplate ? setLlotaRespotTemplate.value.trim() : '';
+  const dxRespotTemplateVal = setDxRespotTemplate ? setDxRespotTemplate.value.trim() : '';
   const maxAgeVal = parseInt(setMaxAge.value, 10) || 5;
+  const maxDistVal = parseInt(setMaxDist.value, 10) || 0;
   const sotaMaxAgeVal = parseInt(setSotaMaxAge.value, 10) || 30;
+  const dxcMaxAgeVal = parseInt(setDxcMaxAge.value, 10) || 15;
   const refreshIntervalVal = Math.max(15, parseInt(setRefreshInterval.value, 10) || 30);
   const dwellVal = parseInt(setScanDwell.value, 10) || 7;
   const cwXitVal = parseInt(setCwXit.value, 10) || 0;
+  const cwXitShiftVfoVal = setCwXitShiftVfo.checked;
   const cwFilterVal = parseInt(setCwFilter.value, 10) || 0;
   const ssbFilterVal = parseInt(setSsbFilter.value, 10) || 0;
   const digitalFilterVal = parseInt(setDigitalFilter.value, 10) || 0;
@@ -7535,13 +9290,17 @@ settingsSave.addEventListener('click', async () => {
   const sotaEnabled = setEnableSota.checked;
   const wwffEnabled = setEnableWwff.checked;
   const llotaEnabled = setEnableLlota.checked;
+  const tilesEnabled = setEnableTiles ? setEnableTiles.checked : enableTiles;
   const qrzEnabled = setEnableQrz.checked;
   const qrzUsername = setQrzUsername.value.trim().toUpperCase();
   const qrzPassword = setQrzPassword.value;
   const qrzFullNameEnabled = setQrzFullName.checked;
   const qrzLogbookEnabled = setQrzLogbook.checked;
   const qrzApiKeyVal = setQrzApiKey.value.trim();
-  const myCallsign = setMyCallsign.value.trim().toUpperCase();
+  // Reassign the module-scoped myCallsign directly (no `const` shadow), so
+  // updateSettingsConnBar() picks up the new value when it runs further
+  // down. The chip bar's RBN/PSKR visibility now keys off myCallsign.
+  myCallsign = setMyCallsign.value.trim().toUpperCase();
   let clusterEnabled = setEnableCluster.checked;
   let cwSpotsEnabled = setEnableCwSpots.checked;
   let rbnEnabled = setEnableRbn.checked;
@@ -7575,6 +9334,13 @@ settingsSave.addEventListener('click', async () => {
   const showDxBarEnabled = setShowDxBar.checked;
   showDxBar = showDxBarEnabled;
   updateDxCommandBar();
+  // Collect spotter-origin filter state — array of checked continents,
+  // plus the two zone strings verbatim (the parser handles ranges).
+  const clusterSpotterContinents = Array.from(
+    document.querySelectorAll('#set-cluster-spotter-continents input[data-spotter-cont]:checked')
+  ).map((cb) => cb.dataset.spotterCont);
+  const clusterSpotterCqZonesStr = (document.getElementById('set-cluster-spotter-cq-zones')?.value || '').trim();
+  const clusterSpotterItuZonesStr = (document.getElementById('set-cluster-spotter-itu-zones')?.value || '').trim();
   const clusterTerminalEnabled = setEnableClusterTerminal.checked;
   clusterTerminalBtn.classList.toggle('hidden', !clusterTerminalEnabled);
   const wsjtxEnabled = setEnableWsjtx.checked;
@@ -7585,7 +9351,9 @@ settingsSave.addEventListener('click', async () => {
   const wcagEnabled = setWcagMode.checked;
   const colorRowsEnabled = setColorRows.checked;
   const solarEnabled = setEnableSolar.checked;
-  // Sync meter visibility from Settings Display checkbox
+  // Sync meter visibility from Settings Display checkbox — persist to both
+  // localStorage (fast path on next start) and settings.json (durable across
+  // app updates; localStorage can reset when Electron bumps session partition).
   meterBoxVisible = document.getElementById('set-show-meter').checked;
   localStorage.setItem('meterBoxVisible', meterBoxVisible);
   quickShowMeter.checked = meterBoxVisible;
@@ -7596,6 +9364,8 @@ settingsSave.addEventListener('click', async () => {
   const splitOrientationVal = document.getElementById('set-split-orientation').value;
   const dxccEnabled = setEnableDxcc.checked;
   const freedvEnabled = setEnableFreedv.checked;
+  const freedvUseDataModeVal = document.getElementById('set-freedv-use-data-mode').checked;
+  const freedvForceSidebandVal = document.getElementById('set-freedv-force-sideband').value || '';
   const sotaUploadEnabled = setSotaUpload.checked;
   const sotaUsernameVal = setSotaUsername.value.trim();
   const sotaPasswordVal = setSotaPassword.value;
@@ -7625,7 +9395,6 @@ settingsSave.addEventListener('click', async () => {
   const telemetryEnabled = setEnableTelemetry.checked;
   const lightModeEnabled = setLightMode.checked;
   const smartSdrSpotsEnabled = setSmartSdrSpots.checked;
-  const smartSdrHostVal = setSmartSdrHost.value.trim() || '127.0.0.1';
   const smartSdrMaxAgeVal = parseInt(setSmartSdrMaxAge.value, 10) || 0;
   const smartSdrMaxSpotsVal = parseInt(setSmartSdrMaxSpots.value, 10) || 0;
   const tciSpotsEnabled = setTciSpots.checked;
@@ -7641,6 +9410,7 @@ settingsSave.addEventListener('click', async () => {
   const ssbOverDataVal = setSsbOverData.checked;
   const remoteCwEnabledVal = setRemoteCwEnabled.checked;
   const remoteStunVal = setRemoteStun.checked;
+  const audioSourceVal = setAudioSource ? setAudioSource.value : 'dax';
   const cwKeyPortVal = setCwKeyPort.value || '';
   const launcherEnabled = setEnableLauncher ? setEnableLauncher.checked : false;
   const clubModeEnabled = setClubMode.checked;
@@ -7686,14 +9456,21 @@ settingsSave.addEventListener('click', async () => {
     grid: setGrid.value.trim() || 'FN20jb',
     distUnit: setDistUnit.value,
     maxAgeMin: maxAgeVal,
+    maxDist: maxDistVal,
     sotaMaxAge: sotaMaxAgeVal,
+    dxcMaxAge: dxcMaxAgeVal,
     refreshInterval: refreshIntervalVal,
     scanDwell: dwellVal,
     cwXit: cwXitVal,
+    cwXitShiftVfo: cwXitShiftVfoVal,
     cwFilterWidth: cwFilterVal,
     ssbFilterWidth: ssbFilterVal,
     digitalFilterWidth: digitalFilterVal,
     watchlist: watchlistRaw,
+    respotTemplate: respotTemplateVal,
+    wwffRespotTemplate: wwffRespotTemplateVal,
+    llotaRespotTemplate: llotaRespotTemplateVal,
+    dxRespotTemplate: dxRespotTemplateVal,
     notifyPopup: notifyPopupEnabled,
     notifySound: notifySoundEnabled,
     notifyTimeout: notifyTimeoutVal,
@@ -7701,6 +9478,7 @@ settingsSave.addEventListener('click', async () => {
     enableSota: sotaEnabled,
     enableWwff: wwffEnabled,
     enableLlota: llotaEnabled,
+    enableTiles: tilesEnabled,
     enableQrz: qrzEnabled,
     qrzUsername: qrzUsername,
     qrzPassword: qrzPassword,
@@ -7722,6 +9500,9 @@ settingsSave.addEventListener('click', async () => {
     wsjtxAutoLog: wsjtxAutoLogEnabled,
     myCallsign: myCallsign,
     clusterNodes: clusterNodes,
+    clusterSpotterContinents,
+    clusterSpotterCqZones: clusterSpotterCqZonesStr,
+    clusterSpotterItuZones: clusterSpotterItuZonesStr,
     netReminders: currentNetReminders,
     enableDirectory: setEnableDirectory.checked,
     showBeacons: showBeaconsEnabled,
@@ -7731,12 +9512,19 @@ settingsSave.addEventListener('click', async () => {
     wcagMode: wcagEnabled,
     colorRows: colorRowsEnabled,
     enableSolar: solarEnabled,
+    showMeterBox: meterBoxVisible,
     enableBandActivity: bandActivityEnabled,
     showBearing: showBearingEnabled,
     enableSplitView: enableSplitViewVal,
     splitOrientation: splitOrientationVal,
     enableDxcc: dxccEnabled,
     enableFreedv: freedvEnabled,
+    freedvUseDataMode: freedvUseDataModeVal,
+    freedvForceSideband: freedvForceSidebandVal,
+    enableAutoSstv: document.getElementById('set-enable-auto-sstv').checked,
+    autoSstvInactivityMin: parseInt(document.getElementById('set-auto-sstv-min').value) || 90,
+    enableIdlePause: document.getElementById('set-enable-idle-pause').checked,
+    idlePauseMin: parseInt(document.getElementById('set-idle-pause-min').value) || 20,
     sotaUpload: sotaUploadEnabled,
     sotaUsername: sotaUsernameVal,
     sotaPassword: sotaPasswordVal,
@@ -7773,14 +9561,32 @@ settingsSave.addEventListener('click', async () => {
     logbookType: logbookTypeVal,
     logbookHost: logbookHostVal,
     logbookPort: logbookPortVal,
+    log4omWsjtxBinary: setLog4omWsjtxBinary.checked,
     wavelogUrl: setWavelogUrl.value.trim(),
     wavelogApiKey: setWavelogApiKey.value.trim(),
     wavelogStationId: setWavelogStationId.value.trim(),
+    extraUdpEnabled: setExtraUdp.checked,
+    extraUdpHost: setExtraUdpHost.value.trim() || '127.0.0.1',
+    extraUdpPort: parseInt(setExtraUdpPort.value, 10) || 2237,
+    extraUdpFormat: setExtraUdpFormat.value || 'wsjtx',
+    enableFt8br: setFt8br ? setFt8br.checked : false,
+    ft8brHost: setFt8brHost ? setFt8brHost.value.trim() : '',
+    ft8brPort: setFt8brPort ? (parseInt(setFt8brPort.value, 10) || 2237) : 2237,
+    ft8brComment: setFt8brComment ? setFt8brComment.value : '',
     disableAutoUpdate: disableAutoUpdate,
     enableTelemetry: telemetryEnabled,
     lightMode: lightModeEnabled,
+    panadapterSyncTable: setPanadapterSyncTable.checked,
+    panadapterPota:      setPanadapterPota.checked,
+    panadapterSota:      setPanadapterSota.checked,
+    panadapterWwff:      setPanadapterWwff.checked,
+    panadapterLlota:     setPanadapterLlota.checked,
+    panadapterCluster:   setPanadapterCluster.checked,
+    panadapterRbn:       setPanadapterRbn.checked,
+    panadapterCwSpots:   setPanadapterCwSpots.checked,
+    panadapterPskr:      setPanadapterPskr.checked,
+    panadapterWsjtx:     setPanadapterWsjtx.checked,
     smartSdrSpots: smartSdrSpotsEnabled,
-    smartSdrHost: smartSdrHostVal,
     smartSdrMaxAge: smartSdrMaxAgeVal,
     smartSdrMaxSpots: smartSdrMaxSpotsVal,
     kiwiSdrHost1: setKiwiHost1 ? setKiwiHost1.value.trim() : '',
@@ -7814,9 +9620,13 @@ settingsSave.addEventListener('click', async () => {
     remoteRequireToken: remoteRequireTokenVal,
     remoteToken: remoteTokenVal,
     remotePttTimeout: remotePttTimeoutVal,
+    echocatPairHost: setEchocatPairHost ? setEchocatPairHost.value.trim() : '',
+    echocatTlsCertPath: setEchocatTlsCertPath ? setEchocatTlsCertPath.value.trim() : '',
+    echocatTlsKeyPath: setEchocatTlsKeyPath ? setEchocatTlsKeyPath.value.trim() : '',
     ssbOverData: ssbOverDataVal,
     remoteCwEnabled: remoteCwEnabledVal,
     remoteStun: remoteStunVal,
+    audioSource: audioSourceVal,
     cwKeyPort: cwKeyPortVal,
     enableLauncher: launcherEnabled,
     clubMode: clubModeEnabled,
@@ -7828,21 +9638,33 @@ settingsSave.addEventListener('click', async () => {
   grid = setGrid.value.trim();
   distUnit = setDistUnit.value;
   maxAgeMin = maxAgeVal;
+  maxDistMi = maxDistVal;
   sotaMaxAgeMin = sotaMaxAgeVal;
+  dxcMaxAgeMin = dxcMaxAgeVal;
   scanDwell = dwellVal;
   watchlist = parseWatchlist(watchlistRaw);
   enablePota = potaEnabled;
   enableSota = sotaEnabled;
   enableWwff = wwffEnabled;
   enableLlota = llotaEnabled;
+  enableTiles = tilesEnabled;
   enableCluster = clusterEnabled;
   enableRbn = rbnEnabled;
   enablePskr = pskrEnabled;
   enablePskrMap = pskrMapEnabledVal;
+  // Refresh cluster spotter-origin filter cache from the values we just saved
+  // so the new filter applies on the next getFiltered() pass without waiting
+  // for the next settings broadcast.
+  applyClusterSpotterFilters({
+    clusterSpotterContinents,
+    clusterSpotterCqZones: clusterSpotterCqZonesStr,
+    clusterSpotterItuZones: clusterSpotterItuZonesStr,
+  });
   enableRemote = remoteEnabled;
   enableWsjtx = wsjtxEnabled;
   updateWsjtxStatusVisibility();
   updateRbnButton();
+  updateSettingsConnBar(); // myCallsign change can flip RBN/PSKR chip visibility
   updateDirectoryButton();
   invalidateCwMacroCache();
   updateCwMacroBar();
@@ -7886,6 +9708,9 @@ settingsSave.addEventListener('click', async () => {
   if (spotsPopoutOpen) window.api.sendSpotsPopoutTheme(lightModeEnabled ? 'light' : 'dark');
   if (clusterPopoutOpen) window.api.sendClusterPopoutTheme(lightModeEnabled ? 'light' : 'dark');
   if (jtcatPopoutOpen) window.api.jtcatPopoutTheme(lightModeEnabled ? 'light' : 'dark');
+  window.api.sstvPopoutTheme(lightModeEnabled ? 'light' : 'dark');
+  if (window.api.conditionsPopoutTheme) window.api.conditionsPopoutTheme(lightModeEnabled ? 'light' : 'dark');
+  window.api.sendBandspreadPopoutTheme(lightModeEnabled ? 'light' : 'dark');
   enableDxcc = dxccEnabled;
   licenseClass = licenseClassVal;
   hideOutOfBand = hideOob;
@@ -7893,6 +9718,7 @@ settingsSave.addEventListener('click', async () => {
   hideWorkedParks = hideWorkedParksEnabled;
   tuneClick = tuneClickEnabled;
   enableSplit = enableSplitEnabled;
+  updateSplitIndicator();
   catLogToggleBtn.classList.toggle('hidden', !verboseLogEnabled);
   if (!verboseLogEnabled) {
     catLogPanel.classList.add('hidden');
@@ -7911,6 +9737,14 @@ settingsSave.addEventListener('click', async () => {
   }
   settingsDialog.close();
   render();
+  // Sync the JTCAT-panel FT8BR comment input visibility + value with the
+  // freshly-saved enable/comment so the user doesn't have to reopen JTCAT.
+  if (typeof syncFt8brCommentVisibility === 'function' && setFt8br) {
+    syncFt8brCommentVisibility(setFt8br.checked);
+    if (jtcatFt8brCommentEl && setFt8brComment) {
+      jtcatFt8brCommentEl.value = setFt8brComment.value;
+    }
+  }
   // Update home marker if map is initialized
   if (map) updateHomeMarker();
   if (rbnMap) updateRbnHomeMarker();
@@ -7950,6 +9784,7 @@ function syncActivatorCatPill(className, title) {
 
 window.api.onCatStatus(({ connected, error, wsjtxMode }) => {
   catConnected = connected;
+  updateFlexStatus();
   // Update JTCAT PTT mode indicator
   const pttModeEl = document.getElementById('jtcat-ptt-mode');
   if (pttModeEl) {
@@ -8011,7 +9846,12 @@ window.api.onUpdateAvailable((data) => {
   const dismissBtn = document.getElementById('update-dismiss');
 
   const version = data.version;
-  const headline = data.releaseName || data.headline || '';
+  const rawHeadline = data.releaseName || data.headline || '';
+  // GitHub release titles are often just "v1.5.7" (no prose headline) —
+  // showing "v1.5.7: v1.5.7" reads as a typo (bjh report). Strip the
+  // headline if it's effectively the version string itself.
+  const versionRe = new RegExp('^v?' + version.replace(/\./g, '\\.') + '\\s*$');
+  const headline = versionRe.test(rawHeadline.trim()) ? '' : rawHeadline;
   message.textContent = headline
     ? `v${version}: ${headline}`
     : `POTACAT v${version} is available!`;
@@ -8062,6 +9902,14 @@ window.api.onUpdateError((msg) => {
   actionBtn.textContent = 'Upgrade';
   actionBtn.disabled = false;
   console.error('Update error:', msg);
+  // The button-reset alone produces a "momentary flash" with no user
+  // feedback (WZ1H on macOS v1.5.23). Surface a toast so the user knows
+  // something failed and can grab the build manually if needed.
+  if (typeof showLogToast === 'function') {
+    showLogToast('Auto-update failed: ' + (msg || 'unknown error') +
+      ' — download manually from github.com/Waffleslop/POTACAT/releases',
+      { duration: 8000 });
+  }
 });
 
 window.api.onUpdateDownloaded(() => {
@@ -8891,13 +10739,17 @@ function renderDirvNets(search, bandFilter, statusFilter) {
   }
   if (dirvPlaceholder) dirvPlaceholder.classList.add('hidden');
 
-  const lsbBands = new Set(['160m', '80m', '60m', '40m']);
+  const lsbBands = new Set(['160m', '80m', '40m']);
 
   for (const net of entries) {
     const tr = document.createElement('tr');
     const cd = net._cd;
     if (cd.status === 'live') tr.classList.add('dirv-on-air');
     else if (cd.status === 'soon') tr.classList.add('dirv-upcoming');
+    // Frame the currently tuned net (same tolerance as the spot-row match).
+    if (net.frequency && radioFreqKhz !== null && Math.abs(parseFloat(net.frequency) - radioFreqKhz) < 0.5) {
+      tr.classList.add('dirv-tuned');
+    }
 
     const statusBadge = cd.status === 'live' ? '<span class="dirv-status-badge live">Live</span>'
       : cd.status === 'soon' ? '<span class="dirv-status-badge soon">Soon</span>'
@@ -8913,7 +10765,7 @@ function renderDirvNets(search, bandFilter, statusFilter) {
       r.name === net.name && String(r.frequency) === String(net.frequency)
     );
     const actionCell = alreadyAdded
-      ? '<span class="dir-added-label">\u2713</span>'
+      ? '<button class="dir-remove-btn" type="button" title="Remove from My Net Reminders">\u2713 Remove</button>'
       : '<button class="dir-add-btn" type="button">+ Add</button>';
 
     tr.innerHTML = `<td class="dirv-status-col">${statusBadge}</td>`
@@ -8962,6 +10814,21 @@ function renderDirvNets(search, bandFilter, statusFilter) {
         renderDirectoryView();
         renderNetList(currentNetReminders);
         // Persist immediately so the net reminder survives app restart
+        window.api.saveSettings({ netReminders: currentNetReminders });
+      });
+    }
+    // Remove button — undoes a previous Add. Removes any reminder matching
+    // name+frequency, so works whether the row is a community-directory entry
+    // or a user-fabricated entry (_src === 'user').
+    const removeBtn = tr.querySelector('.dir-remove-btn');
+    if (removeBtn) {
+      removeBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        currentNetReminders = currentNetReminders.filter(r =>
+          !(r.name === net.name && String(r.frequency) === String(net.frequency))
+        );
+        renderDirectoryView();
+        renderNetList(currentNetReminders);
         window.api.saveSettings({ netReminders: currentNetReminders });
       });
     }
@@ -9019,6 +10886,10 @@ function renderDirvSwl(search, bandFilter, statusFilter) {
     const cd = entry._cd;
     if (cd.status === 'live') tr.classList.add('dirv-on-air');
     else if (cd.status === 'soon') tr.classList.add('dirv-upcoming');
+    // Frame the currently tuned broadcast (same logic as the nets table).
+    if (entry.frequency && radioFreqKhz !== null && Math.abs(parseFloat(entry.frequency) - radioFreqKhz) < 0.5) {
+      tr.classList.add('dirv-tuned');
+    }
 
     const statusBadge = cd.status === 'live' ? '<span class="dirv-status-badge live">Live</span>'
       : cd.status === 'soon' ? '<span class="dirv-status-badge soon">Soon</span>'
@@ -9306,7 +11177,7 @@ function renderNetsTable(search) {
       r.name === net.name && r.frequency === net.frequency
     );
     const actionCell = alreadyAdded
-      ? '<span class="dir-added-label">Added</span>'
+      ? '<button class="dir-remove-btn" type="button" title="Remove from My Net Reminders">\u2713 Remove</button>'
       : '<button class="dir-add-btn" type="button">+ Add</button>';
     tr.innerHTML = `<td class="dir-status-col">${dot}</td>`
       + `<td class="dir-name-col">${nameCell}</td>`
@@ -9336,6 +11207,18 @@ function renderNetsTable(search) {
         renderDirectory();
         renderNetList(currentNetReminders);
         // Persist immediately so the net reminder survives app restart
+        window.api.saveSettings({ netReminders: currentNetReminders });
+      });
+    }
+    // Remove from My Nets — undoes a previous Add
+    const removeBtn = tr.querySelector('.dir-remove-btn');
+    if (removeBtn) {
+      removeBtn.addEventListener('click', () => {
+        currentNetReminders = currentNetReminders.filter(r =>
+          !(r.name === net.name && String(r.frequency) === String(net.frequency))
+        );
+        renderDirectory();
+        renderNetList(currentNetReminders);
         window.api.saveSettings({ netReminders: currentNetReminders });
       });
     }
@@ -9563,6 +11446,11 @@ window.api.onWorkedParks((entries) => {
   render();
 });
 
+window.api.onCreditedParks((refs) => {
+  creditedParksSet = new Set(refs || []);
+  render();
+});
+
 function updateParksStatsOverlay() {
   if (!parksStatsOverlay) return;
 
@@ -9593,13 +11481,14 @@ function updateParksStatsOverlay() {
   parksStatsQsos.textContent = totalQsos.toLocaleString();
   parksStatsLocations.textContent = locations.size.toLocaleString();
 
-  // New parks on air right now — POTA spots whose reference is NOT in worked set
+  // New parks on air right now — POTA spots flagged ATNO by the same rule
+  // the table uses (respects strictAtno setting).
   let newOnAir = 0;
   const seenRefs = new Set();
   for (const s of allSpots) {
     if (s.source === 'pota' && s.reference && !seenRefs.has(s.reference)) {
       seenRefs.add(s.reference);
-      if (!workedParksSet.has(s.reference)) newOnAir++;
+      if (isAtnoRef(s.reference)) newOnAir++;
     }
   }
   parksStatsNewNow.textContent = newOnAir;
@@ -9726,20 +11615,33 @@ window.api.onCatFrequency((hz) => {
     if (newBand !== oldBand && bandFilterEl._updateText) bandFilterEl._updateText();
     updateBandButtonActive();
   }
+  // Bandspread auto-follows the radio's band when the table is multi-band, so
+  // a band-crossing tune needs a fresh push. The cursor itself updates via
+  // bandspread-popout-freq which sendCatFrequency already fires.
+  if (newBand !== oldBand) pushBandspreadView(sortSpots(getFiltered()));
   playTuneClick();
   updateBlFreqFromRadio();
-  // Track which spot matches the current frequency
+  // Track which spot matches the current frequency. lastTunedSpot is also
+  // a "pin" that bypasses every spot filter (mode/band/age/region) so the
+  // user can keep a clicked activator visible mid-QSO. Auto-PINNING from
+  // rig poll events is unsafe — when WSJT-X / fldigi / a manual dial drag
+  // moves the rig to a busy digital freq, this would pin a random PSKR/FT8
+  // spot that happens to share the freq, leaking ONE FT8 row into a
+  // user's "SSB only" filter (Zac KF8ELA 2026-05-04). Now we only refresh
+  // the VFO popout's tuned-spot info; the actual pin still updates on
+  // user-initiated click/tune (line 5478). And we still un-pin when the
+  // rig moves AWAY from a previously-pinned freq.
   const onSpot = allSpots.find(s => Math.abs(parseFloat(s.frequency) - newKhz) < 0.5);
   if (onSpot) {
-    if (!lastTunedSpot || onSpot.callsign !== lastTunedSpot.callsign || onSpot.frequency !== lastTunedSpot.frequency) {
-      lastTunedSpot = onSpot;
-      notifyVfoTunedSpot(onSpot);
-    }
-  } else if (lastTunedSpot) {
+    notifyVfoTunedSpot(onSpot);
+  } else if (lastTunedSpot && Math.abs(parseFloat(lastTunedSpot.frequency) - newKhz) >= 0.5) {
+    // Rig moved off the pinned spot's freq — drop the pin.
     lastTunedSpot = null;
     notifyVfoTunedSpot(null);
   }
   if (showTable || showMap) render();
+  // Keep the directory view's tuned-row frame in sync when spinning the VFO.
+  if (currentView === 'directory') renderDirectoryView();
 });
 
 window.api.onCatMode((mode) => {
@@ -9758,6 +11660,9 @@ let radioPower = 0; // last known TX power from CAT (watts)
 let lastLogPower = 0; // last power value entered by user in log dialog (sticky)
 window.api.onCatPower((watts) => {
   radioPower = watts;
+  // Feed the TX-but-no-RF detector: any non-zero power within the arm window
+  // proves the rig is actually producing RF.
+  if (_cwRfTimer && watts > 0) _cwRfSeenPower = true;
 });
 
 // --- Floating S-Meter / SWR Box ---
@@ -9812,6 +11717,8 @@ const smeterBarCanvas = document.getElementById('smeter-bar');
 const smeterTextEl = document.getElementById('smeter-text');
 const swrBarCanvas = document.getElementById('swr-bar');
 const swrTextEl = document.getElementById('swr-text');
+const alcBarCanvas = document.getElementById('alc-bar');
+const alcTextEl = document.getElementById('alc-text');
 
 function drawMeterBar(canvas, level, color) {
   if (!canvas) return;
@@ -9869,6 +11776,31 @@ window.api.onCatSwrRatio((swr) => {
   swrTextEl.style.color = color;
 });
 
+window.api.onCatAlc((val) => {
+  if (meterBoxVisible) meterBox.classList.remove('hidden');
+  // Radios report ALC on 0..255 scale (Kenwood RM3 / Yaesu RM2). Anything
+  // above ~40% ALC is into compression — color accordingly.
+  const pct = Math.min(1, val / 255);
+  const color = pct <= 0 ? '#666' : pct < 0.4 ? '#4ecca3' : pct < 0.7 ? '#ffd740' : pct < 0.9 ? '#f0a500' : '#e94560';
+  drawMeterBar(alcBarCanvas, pct, pct <= 0 ? '#333' : color);
+  alcTextEl.textContent = pct <= 0 ? '—' : Math.round(pct * 100) + '%';
+  alcTextEl.style.color = color;
+});
+
+window.api.onCatPwrMeter((frac) => {
+  if (meterBoxVisible) meterBox.classList.remove('hidden');
+  // Show TX power fraction (0-1) in the ALC row when native ALC is unavailable.
+  // Only overrides the ALC display if the backend returned a non-zero value — so
+  // rigs with real ALC keep their ALC reading, while the X6200/X6100 backend
+  // (which always returns ALC=0) shows power output instead.
+  if (frac <= 0) return;
+  const pct = Math.min(1, frac);
+  const color = pct < 0.5 ? '#4ecca3' : pct < 0.85 ? '#ffd740' : '#e94560';
+  drawMeterBar(alcBarCanvas, pct, color);
+  alcTextEl.textContent = Math.round(pct * 100) + '%';
+  alcTextEl.style.color = color;
+});
+
 window.api.onCatStatus((s) => {
   if (!s.connected) meterBox.classList.add('hidden');
 });
@@ -9879,6 +11811,22 @@ const catLogOutput = document.getElementById('cat-log-output');
 const catLogCopyBtn = document.getElementById('cat-log-copy');
 const catLogClearBtn = document.getElementById('cat-log-clear');
 const catLogToggleBtn = document.getElementById('cat-log-toggle');
+
+// SPLIT pill: click to disable. Confirm so legitimate split users don't
+// lose their setting on a stray click. Settings → Spots stays the only
+// place to enable split (no UI here for turning it ON).
+const splitIndicatorBtn = document.getElementById('split-indicator');
+if (splitIndicatorBtn) {
+  splitIndicatorBtn.addEventListener('click', async () => {
+    if (!enableSplit) return;
+    if (!confirm('Disable Split mode? RX and TX will return to the same VFO.')) return;
+    enableSplit = false;
+    setEnableSplit.checked = false;
+    await window.api.saveSettings({ enableSplit: false });
+    updateSplitIndicator();
+    showLogToast('Split mode OFF', { duration: 1500 });
+  });
+}
 const catLogLines = [];
 const CAT_LOG_MAX = 500;
 
@@ -9908,6 +11856,190 @@ catLogClearBtn.addEventListener('click', () => {
   catLogOutput.value = '';
 });
 
+// --- Report a Bug flow ---
+// One-click path that guides users through capturing a verbose log and
+// packaging it with diagnostic metadata for Discord #bug-report.
+// Replaces the manual "open settings, toggle verbose, save, find the log
+// button, reproduce, copy" sequence.
+(function setupReportBug() {
+  const btn = document.getElementById('report-bug-btn');
+  if (!btn) return;
+
+  async function buildReport() {
+    const s = await window.api.getSettings();
+    const rigs = s.rigs || [];
+    const activeRig = rigs.find(r => r.id === s.activeRigId) || rigs[0];
+    const rigDesc = activeRig
+      ? [activeRig.name, activeRig.model, activeRig.catTarget && activeRig.catTarget.type,
+         activeRig.catTarget && (activeRig.catTarget.host ? activeRig.catTarget.host + ':' + activeRig.catTarget.port : activeRig.catTarget.path)]
+        .filter(Boolean).join(' / ')
+      : '(none configured)';
+    const enabled = [
+      s.enablePota && 'POTA', s.enableSota && 'SOTA', s.enableWwff && 'WWFF', s.enableLlota && 'LLOTA',
+      s.enableCluster && 'DX-Cluster', s.enableCwSpots && 'CW-Spots', s.enableRbn && 'RBN',
+      s.enablePskr && 'PSKR', s.enableDxcc && 'DXCC', s.enableFreedv && 'FreeDV',
+      s.enableAutoSstv && 'Auto-SSTV',
+    ].filter(Boolean).join(', ') || '(none)';
+    const md = {
+      version: window._appVersion || s.appVersion || 'unknown',
+      platform: window.api.platform,
+      rig: rigDesc,
+      callsign: (s.myCallsign || '(not set)').toUpperCase(),
+      features: enabled,
+    };
+    const log = catLogLines.join('\n') || '(log is empty — verbose logging may not have captured anything during the repro)';
+    return [
+      '## POTACAT Bug Report',
+      '',
+      '**Version:** v' + md.version,
+      '**Platform:** ' + md.platform,
+      '**Rig:** ' + md.rig,
+      '**Callsign:** ' + md.callsign,
+      '**Features enabled:** ' + md.features,
+      '',
+      '### What I tried to do',
+      '<!-- fill in: the steps you took -->',
+      '',
+      '### What happened',
+      '<!-- fill in: what went wrong, what you expected -->',
+      '',
+      '### Verbose log',
+      '```',
+      log,
+      '```',
+    ].join('\n');
+  }
+
+  async function startBugReport() {
+    // Snapshot the pre-flow state so we can restore it on dismiss. The
+    // user expects "Report a Bug" to be a one-shot diagnostic — if they
+    // had Verbose Log off before, they want it off after, and the toggle
+    // button hidden again. Without this, every bug report leaves the
+    // user staring at a Verbose Log button they didn't ask for and don't
+    // know how to remove. (Casey report 2026-04-28.)
+    const s = await window.api.getSettings();
+    const priorVerboseLog = !!s.verboseLog;
+    const priorLogPanelHidden = catLogPanel.classList.contains('hidden');
+    let weEnabledVerbose = false;
+
+    // 1. Enable verbose logging in settings if not already
+    if (!priorVerboseLog) {
+      weEnabledVerbose = true;
+      await window.api.saveSettings({ verboseLog: true });
+      // Re-sync local UI state — show the Verbose Log toggle button
+      if (setVerboseLog) setVerboseLog.checked = true;
+      if (catLogToggleBtn) catLogToggleBtn.classList.remove('hidden');
+    }
+    // 2. Show the log panel + clear existing lines
+    catLogLines.length = 0;
+    catLogOutput.value = '';
+    if (priorLogPanelHidden) {
+      catLogPanel.classList.remove('hidden');
+      catLogToggleBtn.classList.add('active');
+      document.body.classList.add('cat-log-open');
+    }
+    // 3. Float a recording banner with Copy + Cancel
+    let banner = document.getElementById('bug-report-banner');
+    if (!banner) {
+      banner = document.createElement('div');
+      banner.id = 'bug-report-banner';
+      // KF8ELA report: buttons had a tiny clickable strip on macOS — the
+      // native button height was getting clipped by the flex parent's
+      // align-items:center under certain content widths. Explicit min-height,
+      // -webkit-appearance:none on the buttons, and flex-shrink:0 so the
+      // layout can't compress them.
+      banner.style.cssText = 'position:fixed;top:0;left:0;right:0;background:#c24150;color:#fff;padding:12px 16px;font-size:13px;z-index:10000;display:flex;align-items:center;gap:12px;box-shadow:0 2px 8px rgba(0,0,0,0.4);min-height:50px;';
+      document.body.appendChild(banner);
+    }
+    const btnBase = 'flex-shrink:0;-webkit-appearance:none;appearance:none;border-radius:4px;cursor:pointer;font-size:13px;line-height:1.2;min-height:32px;padding:8px 16px;';
+    banner.innerHTML = [
+      '<strong style="flex-shrink:0;">🐞 Recording bug report…</strong>',
+      '<span style="flex:1;min-width:0;">Now reproduce the problem. When the log below contains what you need, click Copy Report.</span>',
+      `<button type="button" id="bug-report-copy" style="${btnBase}background:#fff;color:#c24150;border:none;font-weight:700;">Copy Report</button>`,
+      `<button type="button" id="bug-report-cancel" style="${btnBase}background:transparent;color:#fff;border:1px solid #fff;">Cancel</button>`,
+    ].join('');
+
+    // Push page content down so the menu bar isn't covered by the banner.
+    // Use a ResizeObserver because the banner can wrap to two/three lines
+    // on narrow windows — a fixed padding value would either over- or
+    // under-shoot. (Casey report 2026-04-28: banner overlays the Table
+    // View menu and makes the page hard to navigate.)
+    const applyBannerOffset = () => {
+      if (banner && banner.isConnected) {
+        document.body.style.paddingTop = banner.offsetHeight + 'px';
+      } else {
+        document.body.style.paddingTop = '';
+      }
+    };
+    let bannerRO = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      bannerRO = new ResizeObserver(applyBannerOffset);
+      bannerRO.observe(banner);
+    }
+    applyBannerOffset();
+
+    let dismissed = false;
+    let autoDismissTimer = null;
+    async function dismissBanner() {
+      if (dismissed) return;
+      dismissed = true;
+      if (autoDismissTimer) { clearTimeout(autoDismissTimer); autoDismissTimer = null; }
+      if (bannerRO) { try { bannerRO.disconnect(); } catch {} bannerRO = null; }
+      banner.remove();
+      document.body.style.paddingTop = '';
+
+      // Restore prior verbose-log state — but only if WE turned it on AND
+      // it's still on (don't undo a user who manually toggled it off
+      // mid-flow). Same defensive read for the panel.
+      if (weEnabledVerbose) {
+        try {
+          const cur = await window.api.getSettings();
+          if (cur.verboseLog === true) {
+            await window.api.saveSettings({ verboseLog: false });
+            if (setVerboseLog) setVerboseLog.checked = false;
+            if (catLogToggleBtn) catLogToggleBtn.classList.add('hidden');
+          }
+        } catch {}
+      }
+      if (priorLogPanelHidden && !catLogPanel.classList.contains('hidden')) {
+        catLogPanel.classList.add('hidden');
+        if (catLogToggleBtn) catLogToggleBtn.classList.remove('active');
+        document.body.classList.remove('cat-log-open');
+      }
+    }
+
+    banner.querySelector('#bug-report-cancel').onclick = dismissBanner;
+    banner.querySelector('#bug-report-copy').onclick = async () => {
+      const report = await buildReport();
+      // Use main-process clipboard via IPC — navigator.clipboard.writeText
+      // silently fails in some Electron focus/permission contexts.
+      let copied = false;
+      try {
+        const result = await window.api.copyToClipboard(report);
+        copied = !!(result && result.ok);
+      } catch { copied = false; }
+      if (!copied) {
+        // Last-ditch fallback: drop the report in the log textarea + select it
+        catLogOutput.value = report;
+        catLogOutput.select();
+      }
+      banner.innerHTML = copied
+        ? '<strong>✅ Copied to clipboard.</strong><span style="flex:1">Paste it into Discord #bug-report. Fill in the "What I tried" and "What happened" sections before sending.</span><button type="button" id="bug-report-close" style="background:transparent;color:#fff;border:1px solid #fff;padding:4px 10px;border-radius:3px;cursor:pointer;font-size:12px;">Close</button>'
+        : '<strong>⚠ Clipboard write failed.</strong><span style="flex:1">The report is shown in the log below — select all, copy manually, paste in Discord.</span><button type="button" id="bug-report-close" style="background:transparent;color:#fff;border:1px solid #fff;padding:4px 10px;border-radius:3px;cursor:pointer;font-size:12px;">Close</button>';
+      banner.querySelector('#bug-report-close').onclick = dismissBanner;
+      applyBannerOffset();
+      // Auto-dismiss after 20 s so the banner doesn't linger forever
+      autoDismissTimer = setTimeout(dismissBanner, 20000);
+    };
+  }
+
+  btn.addEventListener('click', () => {
+    // Close the Quick Settings dropdown so the banner isn't hidden behind it
+    if (settingsDropdown) settingsDropdown.classList.remove('open');
+    startBugReport();
+  });
+})();
+
 // --- Solar data listener ---
 function updateSolarVisibility() {
   const method = enableSolar ? 'remove' : 'add';
@@ -9916,24 +12048,32 @@ function updateSolarVisibility() {
   aStatusEl.classList[method]('hidden');
 }
 
-window.api.onSolarData(({ sfi, kIndex, aIndex }) => {
+window.api.onSolarData((payload) => {
+  const { sfi, kIndex, aIndex } = payload || {};
   const hidden = enableSolar ? '' : ' hidden';
 
-  // SFI: higher is better
-  const sfiClass = sfi >= 100 ? 'connected' : sfi >= 70 ? 'warn' : 'disconnected';
-  sfiStatusEl.textContent = `SFI ${sfi}`;
-  sfiStatusEl.className = `status solar-pill ${sfiClass}${hidden}`;
-
-  // K-index: lower is better
-  const kClass = kIndex <= 2 ? 'connected' : kIndex <= 4 ? 'warn' : 'disconnected';
-  kStatusEl.textContent = `K ${kIndex}`;
-  kStatusEl.className = `status solar-pill ${kClass}${hidden}`;
-
-  // A-index: lower is better
-  const aClass = aIndex <= 7 ? 'connected' : aIndex <= 20 ? 'warn' : 'disconnected';
-  aStatusEl.textContent = `A ${aIndex}`;
-  aStatusEl.className = `status solar-pill ${aClass}${hidden}`;
+  if (sfi != null) {
+    const sfiClass = sfi >= 100 ? 'connected' : sfi >= 70 ? 'warn' : 'disconnected';
+    sfiStatusEl.textContent = `SFI ${sfi}`;
+    sfiStatusEl.className = `status solar-pill ${sfiClass}${hidden}`;
+  }
+  if (kIndex != null) {
+    const kClass = kIndex <= 2 ? 'connected' : kIndex <= 4 ? 'warn' : 'disconnected';
+    kStatusEl.textContent = `K ${kIndex}`;
+    kStatusEl.className = `status solar-pill ${kClass}${hidden}`;
+  }
+  if (aIndex != null) {
+    const aClass = aIndex <= 7 ? 'connected' : aIndex <= 20 ? 'warn' : 'disconnected';
+    aStatusEl.textContent = `A ${aIndex}`;
+    aStatusEl.className = `status solar-pill ${aClass}${hidden}`;
+  }
+  // Note: the full Conditions panel lives in conditions-popout.html and
+  // subscribes to its own solar-data IPC — no in-window render here.
 });
+
+// Conditions popout owns its own render — see renderer/conditions-popout.js.
+
+
 
 // --- Band Activity Heatmap ---
 const HEATMAP_BANDS = ['160m', '80m', '60m', '40m', '30m', '20m', '17m', '15m', '12m', '10m', '6m', '4m', '2m', '70cm'];
@@ -9964,7 +12104,7 @@ function renderBandActivity() {
   });
 
   // Aggregate by band × continent
-  const counts = {}; // key: "band|continent" → count
+  const counts = {}; // key: "band|continent" -> count
   for (const s of recentSpots) {
     if (!s.band || !s.continent) continue;
     const key = `${s.band}|${s.continent}`;
@@ -10549,14 +12689,54 @@ setCwWpm.addEventListener('change', () => {
   }
 });
 
-// CW key events from main process → sidetone
+// CW key events from main process -> sidetone
 window.api.onCwKey(({ down }) => {
   console.log(`[Sidetone] key down=${down} checked=${setCwSidetone.checked} ctx=${!!sidetoneCtx}`);
   if (setCwSidetone.checked) {
     initSidetone();
     sidetoneKey(down);
   }
+  // "Keying but no RF" diagnostic — if the operator is sending CW through
+  // POTACAT but the rig reports zero forward power for 2+ seconds, the most
+  // common causes are: wrong CW key source on the rig (USB vs. paddle jack),
+  // CW power turned to 0 in rig menu, or the rig is in TUNE/lock-out.
+  if (down) noteCwKeyDown();
 });
+
+// TX-but-no-RF detector. Arm a 2.5 s watcher on each key-down; if we see any
+// non-zero power report during the window, the rig is happy. Otherwise, the
+// watcher fires and emits a throttled toast pointing at the usual suspects.
+let _cwRfArmedAt = 0;
+let _cwRfSeenPower = false;
+let _cwRfTimer = null;
+let _cwRfLastToast = 0;
+function noteCwKeyDown() {
+  _cwRfArmedAt = Date.now();
+  _cwRfSeenPower = false;
+  if (_cwRfTimer) clearTimeout(_cwRfTimer);
+  _cwRfTimer = setTimeout(() => {
+    _cwRfTimer = null;
+    if (_cwRfSeenPower) return;
+    const now = Date.now();
+    if (now - _cwRfLastToast < 10 * 60 * 1000) return; // throttle per 10 min
+    _cwRfLastToast = now;
+    showTuneBlockedToast('Radio is keying CW but reporting no RF. Check the rig\u2019s CW key source (paddle jack vs. USB), CW power level, and that the rig isn\u2019t in TUNE or menu mode.');
+  }, 2500);
+}
+function showTuneBlockedToast(msg) {
+  // Reuse the tune-blocked-toast DOM node for any transient notification.
+  let t = document.getElementById('tune-blocked-toast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'tune-blocked-toast';
+    t.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:#e94560;color:#fff;padding:12px 24px;border-radius:8px;font-size:15px;font-weight:bold;z-index:10001;pointer-events:none;box-shadow:0 4px 20px rgba(233,69,96,0.5);opacity:0;transition:opacity 0.2s';
+    document.body.appendChild(t);
+  }
+  t.textContent = msg;
+  t.style.opacity = '1';
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.style.opacity = '0'; }, 5000);
+}
 
 // CW keyer status
 const cwTextDisplay = document.getElementById('cw-text-display');
@@ -10571,8 +12751,13 @@ window.api.onCwKeyerStatus(({ enabled, cwAuth, winkeyer, version }) => {
     cwKeyerStatusEl.style.background = '#b8860b';
     if (winkeyerVersionEl) winkeyerVersionEl.textContent = `WinKeyer v${version || '?'} connected`;
   } else if (cwAuth) {
-    cwKeyerStatusEl.textContent = cwAuth === 'bind' ? 'CW' : 'CW (?)';
-    cwKeyerStatusEl.title = `CW keyer active — ${cwAuth === 'bind' ? 'bound to SmartSDR' : 'unbound (CW may still work)'}`;
+    // 'gui' = Flex Direct (POTACAT is the GUI client) — a fully authorized CW
+    // state, same as 'bind'. Only a genuinely unbound keyer shows "(?)".
+    const cwAuthOk = cwAuth === 'bind' || cwAuth === 'gui';
+    cwKeyerStatusEl.textContent = cwAuthOk ? 'CW' : 'CW (?)';
+    cwKeyerStatusEl.title = cwAuth === 'gui'
+      ? 'CW keyer active — Flex Direct (POTACAT is the GUI client)'
+      : `CW keyer active — ${cwAuth === 'bind' ? 'bound to SmartSDR' : 'unbound (CW may still work)'}`;
     cwKeyerStatusEl.style.background = '#b8860b';
   }
 });
@@ -10848,6 +13033,7 @@ async function updateVoiceMacroBar() {
     (function(idx) {
       var btn = document.createElement('button');
       btn.type = 'button';
+      btn.dataset.idx = String(idx);
       btn.textContent = voiceMacroLabels[idx] || ('V' + (idx + 1));
       var voiceHk = hotkeyBindings.find(function(h) { return h.action === 'voice-macro-' + (idx + 1); });
       var fKeyHint = voiceHk && voiceHk.key ? ' (' + voiceHk.key + ')' : '';
@@ -10900,6 +13086,16 @@ function stopVoicePlayback() {
   voicePlayingIdx = -1;
   if (voiceMacroBtns) voiceMacroBtns.querySelectorAll('button.active').forEach(b => b.classList.remove('active'));
 }
+
+// Phone-tapped a macro slot — same path as a local button press. The button
+// reference is best-effort (we look up the rendered button so the active
+// styling matches local clicks); falls back to null if the macro bar is
+// hidden, which playVoiceMacro tolerates.
+window.api.onPlayVoiceMacro((idx) => {
+  if (typeof playVoiceMacro !== 'function') return;
+  const btn = voiceMacroBtns ? voiceMacroBtns.querySelector(`button[data-idx="${idx}"]`) : null;
+  playVoiceMacro(idx, btn);
+});
 
 // Voice macro recording UI in Settings
 async function renderVoiceMacroEditor() {
@@ -11068,6 +13264,14 @@ function keyEventToString(e) {
 
 function executeHotkeyAction(binding) {
   const a = binding.action || '';
+  // Surface to the CAT log panel (not just devtools) so users diagnosing
+  // a misbehaving hotkey can actually see what happened. bjh on v1.5.20+:
+  // his Ctrl-F1 fires the binding but visible action depends on the tune
+  // param being non-empty — log loudly if it isn't. K3SBP 2026-05-15.
+  if (window.api && window.api.jtcatLog) {
+    window.api.jtcatLog('[Hotkey] execute ' + a + (binding.param ? ' (' + binding.param + ')' : ''));
+  }
+  console.log('[Hotkey] execute', a, binding.param || '');
   const cwMatch = a.match(/^cw-macro-(\d)$/);
   if (cwMatch) {
     const idx = parseInt(cwMatch[1], 10) - 1;
@@ -11091,11 +13295,24 @@ function executeHotkeyAction(binding) {
     window.api.rigControl({ action: 'set-nb', value: _hotkeyNbState });
     return;
   }
-  if (a === 'tune' && binding.param) {
+  if (a === 'tune') {
+    if (!binding.param) {
+      if (window.api && window.api.jtcatLog) {
+        window.api.jtcatLog('[Hotkey] tune action has no frequency configured — set "<freq kHz> <mode>" (e.g. "14025 CW") in Settings → Hotkeys');
+      }
+      console.warn('[Hotkey] tune action has no param — set "<freq> <mode>" in Settings → Hotkeys');
+      return;
+    }
     const parts = binding.param.split(/\s+/);
     const freq = parseFloat(parts[0]);
     const mode = parts[1] || '';
-    if (freq) window.api.tune(String(freq), mode);
+    if (!freq) {
+      if (window.api && window.api.jtcatLog) {
+        window.api.jtcatLog('[Hotkey] tune param "' + binding.param + '" — could not parse frequency. Format: "<freq kHz> <mode>" (e.g. "14025 CW")');
+      }
+      return;
+    }
+    window.api.tune(String(freq), mode);
     return;
   }
 }
@@ -11110,6 +13327,15 @@ document.addEventListener('keydown', (e) => {
   if (!keyStr || keyStr === 'Control' || keyStr === 'Alt' || keyStr === 'Shift') return;
 
   const binding = hotkeyBindings.find(b => b.key === keyStr);
+  // Diagnostic: route chorded keys (Ctrl/Alt/Meta + key) to the CAT log
+  // panel so users without devtools open can see what their hotkey is
+  // doing. Bare typing keys stay console-only to avoid spam.
+  const isChord = e.ctrlKey || e.altKey || e.metaKey;
+  if (isChord && window.api && window.api.jtcatLog) {
+    window.api.jtcatLog('[Hotkey] keydown ' + JSON.stringify(keyStr) +
+      (binding ? ' → ' + binding.action : ' (no binding configured)'));
+  }
+  console.log('[Hotkey] keydown', JSON.stringify(keyStr), binding ? '→ ' + binding.action : '(no binding)');
   if (binding) {
     e.preventDefault();
     executeHotkeyAction(binding);
@@ -11810,10 +14036,22 @@ window.api.onFreedvSync((data) => {
 window.api.onFreedvStatus(() => {});
 
 // Auto-start: main process detected FreeDV mode on tune
-// VFO LOG button → open log form with last tuned spot
+// VFO LOG button -> open log form. Use the radio's CURRENT freq + mode
+// rather than whatever lastTunedSpot was set to — by the time the user is
+// pressing the popout's LOG button they may have spun the VFO away from
+// the original spot, and KD2TJU reported the modal opening with a stale
+// (or worst-case missing) mode in v1.5.5. We still keep the spot's
+// callsign / reference / source so the form is usefully pre-filled.
 window.api.onOpenLogForm(() => {
-  if (lastTunedSpot) openLogPopup(lastTunedSpot);
-  else openQuickLog();
+  if (lastTunedSpot) {
+    openLogPopup({
+      ...lastTunedSpot,
+      frequency: radioFreqKhz ? String(radioFreqKhz) : lastTunedSpot.frequency,
+      mode: radioMode || lastTunedSpot.mode,
+    });
+  } else {
+    openQuickLog();
+  }
 });
 
 window.api.onFreedvAutoStart(async (mode) => {
@@ -11889,7 +14127,7 @@ piAccessEl.addEventListener('click', (e) => {
   e.stopPropagation();
   const mod = e.ctrlKey || e.metaKey;
   if (!mod || !e.shiftKey) return;
-  // Ctrl+Alt+Shift+Click (Cmd+Alt+Shift on Mac) → revoke access
+  // Ctrl+Alt+Shift+Click (Cmd+Alt+Shift on Mac) -> revoke access
   if (e.altKey && piUnlocked) {
     const txt = piOverlay.querySelector('.pi-overlay-text');
     txt.textContent = 'ACCESS: REVOKED';
@@ -11906,7 +14144,7 @@ piAccessEl.addEventListener('click', (e) => {
     window.api.saveSettings({ piAccess: false });
     return;
   }
-  // Ctrl+Shift+Click (Cmd+Shift on Mac) → grant access
+  // Ctrl+Shift+Click (Cmd+Shift on Mac) -> grant access
   if (piUnlocked) return;
   piOverlay.classList.remove('hidden');
   setTimeout(() => {
@@ -12219,6 +14457,10 @@ document.getElementById('welcome-start').addEventListener('click', async () => {
   const distUnitVal = document.getElementById('welcome-dist-unit').value;
   const licenseClassVal = document.getElementById('welcome-license-class').value;
   const hideOobChecked = document.getElementById('welcome-hide-oob').checked;
+  const autoSstvChecked = document.getElementById('welcome-enable-auto-sstv').checked;
+  const autoSstvMinVal = Math.max(5, Math.min(600, parseInt(document.getElementById('welcome-auto-sstv-min').value, 10) || 90));
+  const ft8brEl = document.getElementById('welcome-enable-ft8br');
+  const ft8brChecked = ft8brEl ? ft8brEl.checked : false;
   const lightModeEnabled = welcomeLightMode.checked;
   const qrzUser = (document.getElementById('welcome-qrz-user')?.value || '').trim().toUpperCase();
   const qrzPass = document.getElementById('welcome-qrz-pass')?.value || '';
@@ -12232,6 +14474,9 @@ document.getElementById('welcome-start').addEventListener('click', async () => {
     distUnit: distUnitVal,
     licenseClass: licenseClassVal,
     hideOutOfBand: hideOobChecked,
+    enableAutoSstv: autoSstvChecked,
+    autoSstvInactivityMin: autoSstvMinVal,
+    enableFt8br: ft8brChecked,
     firstRun: false,
     lastVersion: currentSettings.appVersion,
     lightMode: lightModeEnabled,
@@ -12254,6 +14499,10 @@ document.getElementById('welcome-start').addEventListener('click', async () => {
   }
 
   await window.api.saveSettings(saveData);
+  // Mirror lastVersion into localStorage too — see checkFirstRun for why.
+  if (saveData.lastVersion) {
+    try { localStorage.setItem('whatsNewSeenVersion', saveData.lastVersion); } catch {}
+  }
 
   welcomeDialog.close();
   // Reload prefs so the main UI reflects welcome choices
@@ -12262,7 +14511,14 @@ document.getElementById('welcome-start').addEventListener('click', async () => {
 
 async function checkFirstRun(force = false) {
   const s = await window.api.getSettings();
-  const isNewVersion = s.appVersion && s.lastVersion !== s.appVersion;
+  // Track "What's New seen" in BOTH settings.json (lastVersion) AND localStorage
+  // (whatsNewSeenVersion). The localStorage backup catches at least two ways
+  // settings.json can fail to persist the lastVersion update on slow disks /
+  // forced exits / partial saves overlapping startup. Either source counts as
+  // "seen" — we only show What's New when neither matches the current version.
+  const seenLs = (() => { try { return localStorage.getItem('whatsNewSeenVersion'); } catch { return null; } })();
+  const versionAlreadySeen = (s.lastVersion === s.appVersion) || (seenLs === s.appVersion);
+  const isNewVersion = s.appVersion && !versionAlreadySeen;
 
   if (force || s.firstRun) {
     // Reset welcome rig state
@@ -12279,6 +14535,11 @@ async function checkFirstRun(force = false) {
       if (s.distUnit) document.getElementById('welcome-dist-unit').value = s.distUnit;
       if (s.licenseClass) document.getElementById('welcome-license-class').value = s.licenseClass;
       document.getElementById('welcome-hide-oob').checked = s.hideOutOfBand === true;
+      // Auto-SSTV default is ON for fresh installs (the HTML `checked`
+      // attribute handles that); on re-open we reflect whatever the user
+      // has saved — `!== false` so undefined stays ON.
+      document.getElementById('welcome-enable-auto-sstv').checked = s.enableAutoSstv !== false;
+      document.getElementById('welcome-auto-sstv-min').value = s.autoSstvInactivityMin || 90;
       const welcomeQrzUser = document.getElementById('welcome-qrz-user');
       const welcomeQrzPass = document.getElementById('welcome-qrz-pass');
       if (welcomeQrzUser) welcomeQrzUser.value = s.qrzUsername || '';
@@ -12294,7 +14555,11 @@ async function checkFirstRun(force = false) {
     }
     welcomeDialog.showModal();
   } else if (isNewVersion) {
-    // Version changed — show "What's New" release notes, not the welcome screen
+    // Version changed — show "What's New" release notes, not the welcome screen.
+    // Mark "seen" in localStorage FIRST (synchronous, can't race) so even if
+    // the settings.json write below loses (slow disk, force-quit, overlapping
+    // partial save), we still won't re-show on next launch.
+    try { localStorage.setItem('whatsNewSeenVersion', s.appVersion); } catch {}
     await window.api.saveSettings({ lastVersion: s.appVersion });
     showWhatsNew(s.appVersion);
   }
@@ -12338,7 +14603,7 @@ function formatReleaseNotes(md) {
   // Strip any "Generated with" / Claude / Anthropic footer lines
   md = md.replace(/^.*(?:generated with|claude|anthropic).*$/gim, '').trim();
 
-  // Simple markdown → HTML for release notes
+  // Simple markdown -> HTML for release notes
   return md
     .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
     .replace(/^## (.+)$/gm, '<h4 style="margin:12px 0 6px;color:var(--text-primary);">$1</h4>')
@@ -12870,13 +15135,31 @@ function updateActivatorCounter() {
 
 function renderActivatorLog() {
   activatorLogBody.innerHTML = '';
+  // Pre-compute the filter for the PREV badge: a call counts as "worked
+  // before" only if it has at least one QSO entry that ISN'T from this
+  // activation (today, this park ref). Without this filter, every call
+  // logged in the current session shows PREV the moment it's saved
+  // — the freshly-written QSO is already in workedQsos before we render
+  // (Casey: "every call has PREV by it. I know I've not worked every
+  // call previously.").
+  const todayUtc = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+  const currentRefs = activatorParkRefs.map(p => (p.ref || '').toUpperCase());
+  function isPriorWork(call) {
+    const entries = workedQsos.get(call) || [];
+    return entries.some((e) => {
+      // Skip entries from today at any of this activation's park refs.
+      const sameDay = e.date === todayUtc;
+      const sameRef = currentRefs.includes((e.ref || '').toUpperCase());
+      return !(sameDay && sameRef);
+    });
+  }
   // Newest on top
   for (let i = activatorContacts.length - 1; i >= 0; i--) {
     const c = activatorContacts[i];
     const tr = document.createElement('tr');
     tr.dataset.idx = i;
-    // Check if this callsign has been worked before (from main logbook)
-    const workedBefore = workedQsos.has(c.callsign.toUpperCase());
+    // Check if this callsign has been worked before (excluding this activation's own QSOs)
+    const workedBefore = isPriorWork(c.callsign.toUpperCase());
     const dupeFlag = workedBefore ? '<span class="act-log-dupe" title="Worked before">PREV</span>' : '';
     const p2pBadge = (c.theirParks && c.theirParks.length > 0) ? `<span class="act-log-p2p" title="P2P: ${c.theirParks.join(', ')}">P2P</span>` : '';
     tr.innerHTML = `
@@ -13181,6 +15464,7 @@ async function showPastActivations() {
       detail.innerHTML = `
         <div class="activator-history-actions">
           <button class="act-hist-export-btn" title="Export this activation as ADIF">Export ADIF</button>
+          <button class="act-hist-pota-upload-btn" title="Save ADIF and open POTA.app upload page">Upload to POTA.app</button>
           <button class="act-hist-map-btn" title="Show contacts on map">Map</button>
           <button class="act-hist-share-btn" title="Save map as shareable image">Share Image</button>
           <button class="act-hist-delete-btn" title="Delete this activation">Delete</button>
@@ -13206,6 +15490,13 @@ async function showPastActivations() {
       detail.querySelector('.act-hist-export-btn').addEventListener('click', (e) => {
         e.stopPropagation();
         exportPastActivation(act);
+      });
+      // Upload to POTA.app button — saves ADIF to a known location, opens
+      // pota.app's upload page, and reveals the file in the OS file
+      // manager so the user can drag-drop it onto the upload UI.
+      detail.querySelector('.act-hist-pota-upload-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        uploadPastActivationToPota(act);
       });
       // Map button
       detail.querySelector('.act-hist-map-btn').addEventListener('click', (e) => {
@@ -13243,9 +15534,10 @@ async function showPastActivations() {
   }
 }
 
-/** Export a past activation's QSOs as ADIF */
-async function exportPastActivation(act) {
-  const qsos = act.contacts.map(c => ({
+/** Build the ADIF-shaped QSO list for one of `getPastActivations()`'s entries.
+ *  Shared between the "Export ADIF" and "Upload to POTA.app" paths. */
+function buildActivationAdifQsos(act) {
+  return act.contacts.map(c => ({
     callsign: c.callsign,
     frequency: c.freq ? String(Math.round(parseFloat(c.freq) * 1000)) : '',
     mode: c.mode || '',
@@ -13263,6 +15555,11 @@ async function exportPastActivation(act) {
     sigInfo: c.sigInfo || '',
     myGridsquare: c.myGridsquare || '',
   }));
+}
+
+/** Export a past activation's QSOs as ADIF */
+async function exportPastActivation(act) {
+  const qsos = buildActivationAdifQsos(act);
   try {
     const result = await window.api.exportActivationAdif({ qsos, parkRef: act.parkRef, myCallsign: myCallsign || '' });
     if (result && result.success) {
@@ -13270,6 +15567,39 @@ async function exportPastActivation(act) {
     }
   } catch (err) {
     console.error('[Activator] Export failed:', err);
+  }
+}
+
+/** One-click upload to POTA.app: writes ADIF to a known POTACAT folder,
+ *  opens pota.app's upload page in the user's browser, and reveals the
+ *  file in Explorer/Finder so the user can drag-drop it on the page.
+ *  Until POTA v3 ships real API keys, this is the sanctioned upload path
+ *  (per Dan WD4DAN, who's on the POTA dev team — current API is private).
+ */
+async function uploadPastActivationToPota(act) {
+  const qsos = buildActivationAdifQsos(act);
+  if (!qsos.length) {
+    showLogToast('No QSOs in this activation', { warn: true });
+    return;
+  }
+  try {
+    const result = await window.api.uploadActivationToPota({
+      qsos, parkRef: act.parkRef, myCallsign: myCallsign || '',
+    });
+    if (result && result.success) {
+      // POTACAT just opened: (1) the upload page in the browser, and
+      // (2) the OS file manager pointed at the ADIF. Tell the user
+      // the simple drag-drop step that completes the workflow.
+      showLogToast(
+        `${result.qsoCount} QSOs ready — drag ${result.fileName} onto the POTA.app upload page`,
+        { duration: 8000 }
+      );
+    } else {
+      showLogToast('Upload prep failed: ' + (result?.error || 'unknown'), { warn: true });
+    }
+  } catch (err) {
+    console.error('[Activator] POTA upload failed:', err);
+    showLogToast('Upload prep failed: ' + err.message, { warn: true });
   }
 }
 
@@ -13658,13 +15988,16 @@ function updateHunterParkDisplay() {
 const crossRefWrap = document.getElementById('activator-crossref-wrap');
 const crossRefToggle = document.getElementById('activator-crossref-toggle');
 const crossRefPopover = document.getElementById('activator-crossref-popover');
+const crossRefSota = document.getElementById('activator-crossref-sota');
 const crossRefWwff = document.getElementById('activator-crossref-wwff');
 const crossRefLlota = document.getElementById('activator-crossref-llota');
 
 function rebuildCrossRefs() {
   activatorCrossRefs = [];
+  const sotaVal = crossRefSota ? crossRefSota.value.trim().toUpperCase() : '';
   const wwffVal = crossRefWwff ? crossRefWwff.value.trim().toUpperCase() : '';
   const llotaVal = crossRefLlota ? crossRefLlota.value.trim().toUpperCase() : '';
+  if (sotaVal) activatorCrossRefs.push({ program: 'SOTA', ref: sotaVal });
   if (wwffVal) activatorCrossRefs.push({ program: 'WWFF', ref: wwffVal });
   if (llotaVal) activatorCrossRefs.push({ program: 'LLOTA', ref: llotaVal });
   window.api.saveSettings({ activatorCrossRefs });
@@ -13691,6 +16024,7 @@ if (crossRefToggle) {
     }
   });
 }
+if (crossRefSota) crossRefSota.addEventListener('blur', rebuildCrossRefs);
 if (crossRefWwff) crossRefWwff.addEventListener('blur', rebuildCrossRefs);
 if (crossRefLlota) crossRefLlota.addEventListener('blur', rebuildCrossRefs);
 
@@ -13745,6 +16079,12 @@ async function activatorLogContact() {
 
   // Log each callsign as a separate QSO with identical fields
   for (const callsign of callsigns) {
+    // Pull the operator name from the QRZ cache so it lands in the ADIF
+    // <NAME> field and shows in the in-memory activator log row. The top-bar
+    // display is a span (no value to read), but qrzData has the source
+    // record from when the lookup ran.
+    const qrzInfo = qrzData.get(callsign.split('/')[0].toUpperCase());
+    const opName = qrzInfo ? qrzDisplayName(qrzInfo) : '';
     const baseFields = {
       callsign,
       frequency: freqKhz ? String(freqKhz) : '',
@@ -13755,6 +16095,7 @@ async function activatorLogContact() {
       rstSent,
       rstRcvd,
       txPower: defaultPower ? String(defaultPower) : '',
+      name: opName,
       state: stateVal,
       stationCallsign: myCallsign || '',
       operator: myCallsign || '',
@@ -13774,7 +16115,9 @@ async function activatorLogContact() {
     for (const xr of activatorCrossRefs) {
       for (const theirPark of theirParks) {
         const qsoData = { ...baseFields, mySig: xr.program.toUpperCase(), mySigInfo: xr.ref };
-        if (xr.program === 'WWFF') qsoData.myWwffRef = xr.ref;
+        if (xr.program === 'SOTA') qsoData.mySotaRef = xr.ref;
+        else if (xr.program === 'WWFF') qsoData.myWwffRef = xr.ref;
+        else if (xr.program === 'LLOTA') qsoData.myLlotaRef = xr.ref;
         if (theirPark) { qsoData.sig = 'POTA'; qsoData.sigInfo = theirPark.ref; }
         allQsoData.push(qsoData);
       }
@@ -14422,7 +16765,7 @@ function updateActivatorModeFromCat(mode) {
   else if (m === 'RTTY') activatorModeSelect.value = 'RTTY';
 }
 
-// Frequency input: Enter or blur → tune radio
+// Frequency input: Enter or blur -> tune radio
 if (activatorFreqInput) {
   activatorFreqInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
@@ -14446,7 +16789,7 @@ function tuneActivatorFreq() {
   window.api.tune(khz, activatorModeSelect.value);
 }
 
-// Mode selector change → tune radio to same freq with new mode
+// Mode selector change -> tune radio to same freq with new mode
 if (activatorModeSelect) {
   activatorModeSelect.addEventListener('change', () => {
     resetActivatorRst();
@@ -14478,7 +16821,7 @@ if (activatorCallsignInput) {
   });
 }
 
-/** Simple freq → band for activator. Input in kHz. */
+/** Simple freq -> band for activator. Input in kHz. */
 function freqToBandActivator(khz) {
   if (khz >= 1800 && khz <= 2000) return '160m';
   if (khz >= 3500 && khz <= 4000) return '80m';
@@ -14497,6 +16840,9 @@ function freqToBandActivator(khz) {
 }
 
 // --- Multi-Park Dialog ---
+// Max number of park references per side (activator's own or hunter's).
+// 4-fers and 5-fers are common in EU; 6 leaves headroom.
+const MAX_N_FER = 6;
 let multiparkContext = null; // 'my' or 'hunter'
 const multiparkDialog = document.getElementById('multipark-dialog');
 const multiparkTitle = document.getElementById('multipark-title');
@@ -14511,24 +16857,37 @@ function openMultiparkDialog(context) {
   multiparkTitle.textContent = context === 'my' ? 'My Parks (MY_SIG_INFO)' : "Hunter's Parks (SIG_INFO)";
   const refs = context === 'my' ? activatorParkRefs : hunterParkRefs;
   multiparkSlots.innerHTML = '';
-  // Populate existing slots
-  if (refs.length === 0) {
+
+  // Seed from the corresponding single-input field if the refs array is empty
+  // but the user has typed something into it — lets Ctrl+M pick up the in-progress
+  // ref without forcing the user to re-type it as slot 1.
+  const singleInputId = context === 'my' ? 'activator-park-ref' : 'activator-hunter-park';
+  const singleInput = document.getElementById(singleInputId);
+  const typed = (singleInput && singleInput.value || '').trim().toUpperCase();
+  const seeded = refs.length === 0 && typed ? [{ ref: typed, name: '' }] : null;
+
+  // Populate slots from existing refs (or the seeded one)
+  const source = seeded || refs;
+  for (const p of source) {
+    addMultiparkSlot(p.ref, p.name);
+  }
+  // Always append one empty slot and focus it — this is the "I just typed park A,
+  // now I want to type park B" flow. If we're already at the cap, skip.
+  const currentCount = multiparkSlots.querySelectorAll('.multipark-slot').length;
+  if (currentCount < MAX_N_FER) {
     addMultiparkSlot('', '');
-  } else {
-    for (const p of refs) {
-      addMultiparkSlot(p.ref, p.name);
-    }
   }
   updateMultiparkAddBtn();
   multiparkDialog.showModal();
-  // Focus first input
-  const first = multiparkSlots.querySelector('.multipark-ref-input');
-  if (first) first.focus();
+  // Focus the last slot (the empty one, or the only slot if already at cap)
+  const slots = multiparkSlots.querySelectorAll('.multipark-ref-input');
+  const focusTarget = slots[slots.length - 1];
+  if (focusTarget) focusTarget.focus();
 }
 
 function addMultiparkSlot(ref, name) {
   const slotCount = multiparkSlots.querySelectorAll('.multipark-slot').length;
-  if (slotCount >= 3) return;
+  if (slotCount >= MAX_N_FER) return;
   const slot = document.createElement('div');
   slot.className = 'multipark-slot';
   slot.innerHTML = `
@@ -14599,7 +16958,7 @@ function addMultiparkSlot(ref, name) {
 
 function updateMultiparkAddBtn() {
   const slotCount = multiparkSlots.querySelectorAll('.multipark-slot').length;
-  multiparkAddBtn.style.display = slotCount >= 3 ? 'none' : '';
+  multiparkAddBtn.style.display = slotCount >= MAX_N_FER ? 'none' : '';
 }
 
 if (multiparkAddBtn) {
@@ -14732,6 +17091,37 @@ var jtcatQuietFreq = 1500;     // auto-detected quiet TX frequency (Hz)
 var jtcatQuietFreqFrame = 0;   // frame counter for throttling quiet freq updates
 var jtcatSpectrumFrame = 0;    // frame counter for throttling spectrum IPC to ~10fps
 
+// --- SmartSDR Direct: synthetic JTCAT audio stream ---
+// On "SmartSDR Direct" the JTCAT audio doesn't come from a Windows DAX
+// device — it comes from VITA-49 dax_rx frames forwarded by main. We
+// schedule those frames into a MediaStreamAudioDestinationNode and hand
+// its .stream to startJtcatAudio() exactly where getUserMedia's stream
+// would go, so the entire downstream pipeline (gain, analyser, waterfall,
+// worklet) is byte-identical to the Windows-device path. K3SBP 2026-05-14.
+var jtcatVita49Ctx = null;
+var jtcatVita49Dest = null;
+var jtcatVita49NextPlay = 0;
+
+window.api.onJtcatVita49Audio(function (frame) {
+  if (!jtcatVita49Ctx || !jtcatVita49Dest || !frame || !frame.pcm || !frame.pcm.length) return;
+  if (jtcatVita49Ctx.state === 'suspended') jtcatVita49Ctx.resume().catch(function () {});
+  var sr = frame.sampleRate || 24000;
+  var pcm = new Float32Array(frame.pcm);
+  var buf = jtcatVita49Ctx.createBuffer(1, pcm.length, sr);
+  buf.getChannelData(0).set(pcm);
+  var src = jtcatVita49Ctx.createBufferSource();
+  src.buffer = buf;
+  src.connect(jtcatVita49Dest);
+  // Schedule packets back-to-back; cap the cursor 500 ms ahead of now so
+  // a network/IPC burst can't strand playback seconds behind real time.
+  var now = jtcatVita49Ctx.currentTime;
+  if (jtcatVita49NextPlay < now || jtcatVita49NextPlay > now + 0.5) {
+    jtcatVita49NextPlay = now;
+  }
+  src.start(jtcatVita49NextPlay);
+  jtcatVita49NextPlay += pcm.length / sr;
+});
+
 async function startJtcatAudio() {
   // Always stop existing audio first to ensure clean device state
   // (prevents stale stream after ECHOCAT releases the shared device)
@@ -14740,29 +17130,66 @@ async function startJtcatAudio() {
   await new Promise(function(r) { setTimeout(r, 300); });
   try {
     var s = await window.api.getSettings();
-    var audioConstraints = {
-      channelCount: 1,
-      echoCancellation: false,
-      noiseSuppression: false,
-      autoGainControl: false,
-    };
-    // Use the same audio input device as ECHOCAT (remoteAudioInput)
-    if (s.remoteAudioInput) {
-      audioConstraints.deviceId = { exact: s.remoteAudioInput };
-    }
-    try {
-      jtcatAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
-    } catch (e) {
-      // Fall back to default device if configured one fails
-      console.warn('[JTCAT] Configured audio input not found, using default:', e.message);
-      delete audioConstraints.deviceId;
-      jtcatAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+
+    if (s.audioSource === 'smartsdr') {
+      // SmartSDR Direct: JTCAT audio is the VITA-49 dax_rx stream that
+      // main forwards as 'jtcat-vita49-audio' frames — not a Windows
+      // audio device. Build a synthetic MediaStream from those frames so
+      // everything below this point (createMediaStreamSource, gain,
+      // analyser, waterfall, worklet) runs unchanged. The frame handler
+      // at module scope schedules incoming PCM into jtcatVita49Dest.
+      jtcatVita49Ctx = new AudioContext();
+      if (jtcatVita49Ctx.state === 'suspended') {
+        try { await jtcatVita49Ctx.resume(); } catch (e) { /* logged below if it bites */ }
+      }
+      jtcatVita49Dest = jtcatVita49Ctx.createMediaStreamDestination();
+      jtcatVita49NextPlay = 0;
+      jtcatAudioStream = jtcatVita49Dest.stream;
+      if (window.api.jtcatLog) window.api.jtcatLog('[JTCAT] Audio source: SmartSDR Direct (VITA-49 dax_rx)');
+    } else {
+      var audioConstraints = {
+        channelCount: 1,
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      };
+      // Use the same audio input device as ECHOCAT (remoteAudioInput)
+      if (s.remoteAudioInput) {
+        audioConstraints.deviceId = { exact: s.remoteAudioInput };
+      }
+      try {
+        jtcatAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      } catch (e) {
+        // Fall back to default device if configured one fails. Silent
+        // fallback used to mask "JTCAT silently decodes nothing" bugs
+        // (e.g. Casey 2026-05-03 — SSTV popout held the rig audio device,
+        // JTCAT got the laptop mic and produced zero decodes), so surface
+        // this loud in the CAT log too.
+        const warn = `[JTCAT] Configured audio input failed (${e.message}). Falling back to default device — decoding may not work if your rig audio is on a different input.`;
+        console.warn(warn);
+        if (window.api.jtcatLog) window.api.jtcatLog(warn);
+        delete audioConstraints.deviceId;
+        jtcatAudioStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints });
+      }
     }
 
     // Use native sample rate and downsample properly to 12kHz for FT8 decoder.
     jtcatAudioCtx = new AudioContext();
     if (jtcatAudioCtx.state === 'suspended') {
-      await jtcatAudioCtx.resume();
+      try { await jtcatAudioCtx.resume(); } catch (e) { console.warn('[JTCAT] resume failed:', e.message); }
+    }
+    // K3SBP 2026-05-04: phone-triggered START on a cold-start desktop
+    // sometimes left the AudioContext suspended even after resume() — the
+    // page hadn't received a user gesture, and despite the
+    // 'autoplay-policy=no-user-gesture-required' switch in main.js,
+    // Chromium can still leave the context in a non-running state. When
+    // that happens, getUserMedia returns a real stream but the worklet /
+    // ScriptProcessor never fires (silent capture). Surface this loud so
+    // the user knows to click the desktop window once.
+    if (jtcatAudioCtx.state !== 'running') {
+      const warn = `[JTCAT] AudioContext state is "${jtcatAudioCtx.state}" after resume() — audio capture will be silent. Click the POTACAT desktop window once to grant audio permission, or restart POTACAT.`;
+      console.warn(warn);
+      if (window.api.jtcatLog) window.api.jtcatLog(warn);
     }
     var source = jtcatAudioCtx.createMediaStreamSource(jtcatAudioStream);
     jtcatAudioSource = source; // prevent GC — Chromium 134+ may collect unrooted audio nodes
@@ -14857,14 +17284,31 @@ async function startJtcatAudio() {
     // Monitor audio stream — some rigs (e.g. Yaesu FT-710) disconnect USB audio during TX
     var audioTrack = jtcatAudioStream.getAudioTracks()[0];
     if (audioTrack) {
+      // Surface the device label that getUserMedia actually grabbed — useful
+      // when the configured device fell through to the system default.
+      try {
+        var deviceLabel = audioTrack.label || '(no label)';
+        var notice = `[JTCAT] Audio capture device: ${deviceLabel}${audioTrack.muted ? ' (MUTED at start — Chromium will not deliver samples)' : ''}`;
+        console.log(notice);
+        if (window.api.jtcatLog) window.api.jtcatLog(notice);
+      } catch {}
       audioTrack.addEventListener('ended', function() {
         console.warn('[JTCAT] Audio track ended (device disconnected?) — restarting capture in 2s');
+        if (window.api.jtcatLog) window.api.jtcatLog('[JTCAT] Audio track ended (device disconnected?) — restarting capture in 2s');
         setTimeout(function() {
           if (jtcatRunning || jtcatRemoteActive) {
             stopJtcatAudio();
             startJtcatAudio();
           }
         }, 2000);
+      });
+      audioTrack.addEventListener('mute', function() {
+        var w = '[JTCAT] Audio track muted by the OS — silent capture until unmuted';
+        console.warn(w);
+        if (window.api.jtcatLog) window.api.jtcatLog(w);
+      });
+      audioTrack.addEventListener('unmute', function() {
+        if (window.api.jtcatLog) window.api.jtcatLog('[JTCAT] Audio track unmuted');
       });
     }
 
@@ -14916,6 +17360,7 @@ if (jtcatRxGainSlider) {
 var jtcatTxGainSlider = document.getElementById('jtcat-tx-gain');
 var jtcatTxGainVal = document.getElementById('jtcat-tx-gain-val');
 var jtcatTxGainLevel = 1.0;
+var jtcatTxGainNode = null; // live GainNode during TX — updated by slider in real time
 // TX Pwr uses a square curve: gain = (pct/100)^2
 // This gives fine control at the low end (FT8 sweet spot ~10-20%)
 // and full range at the top. Slider 14% ≈ 0.02 gain, 20% ≈ 0.04 gain.
@@ -14927,6 +17372,7 @@ if (jtcatTxGainSlider) {
     var pct = parseInt(jtcatTxGainSlider.value, 10);
     jtcatTxGainVal.textContent = pct + '%';
     jtcatTxGainLevel = txPwrToGain(pct);
+    if (jtcatTxGainNode) jtcatTxGainNode.gain.value = jtcatTxGainLevel;
   });
 }
 // Accept RX gain from popout or ECHOCAT
@@ -14940,6 +17386,7 @@ window.api.onJtcatSetRxGain(function(level) {
 // Accept TX gain from popout or ECHOCAT
 window.api.onJtcatSetTxGain(function(level) {
   jtcatTxGainLevel = level;
+  if (jtcatTxGainNode) jtcatTxGainNode.gain.value = level;
   if (jtcatTxGainSlider) {
     jtcatTxGainSlider.value = gainToTxPwr(level);
     jtcatTxGainVal.textContent = gainToTxPwr(level) + '%';
@@ -14967,6 +17414,14 @@ function stopJtcatAudio() {
     jtcatAudioStream.getTracks().forEach(function(t) { t.stop(); });
     jtcatAudioStream = null;
   }
+  // SmartSDR Direct synthetic-stream context — frame handler no-ops once
+  // jtcatVita49Ctx is null, so this cleanly stops the synthetic feed.
+  if (jtcatVita49Ctx) {
+    jtcatVita49Ctx.close().catch(function() {});
+    jtcatVita49Ctx = null;
+  }
+  jtcatVita49Dest = null;
+  jtcatVita49NextPlay = 0;
 }
 
 // Restart JTCAT audio after ECHOCAT releases the shared audio device
@@ -15072,6 +17527,71 @@ jtcatRxFreqInput.addEventListener('change', function() {
   jtcatRxFreqLabel.textContent = jtcatRxFreq + ' Hz';
   if (jtcatRunning) window.api.jtcatSetRxFreq(jtcatRxFreq);
 });
+
+// Hold TX Freq + soundcard latency calibration (K0OTC 2026-05-04).
+// Settings persist via main; engine values are re-applied on every JTCAT
+// start, so a flip here takes effect immediately for a running engine
+// and survives a stop/start cycle.
+const jtcatHoldTxFreqEl = document.getElementById('jtcat-hold-tx-freq');
+const jtcatAudioLatencyMsEl = document.getElementById('jtcat-audio-latency-ms');
+if (jtcatHoldTxFreqEl) {
+  jtcatHoldTxFreqEl.addEventListener('change', function() {
+    window.api.jtcatSetHoldTxFreq(jtcatHoldTxFreqEl.checked);
+  });
+}
+const jtcatAudioLatencyAutoBtn = document.getElementById('jtcat-audio-latency-auto');
+if (jtcatAudioLatencyMsEl) {
+  jtcatAudioLatencyMsEl.addEventListener('change', function() {
+    const ms = parseInt(jtcatAudioLatencyMsEl.value, 10) || 0;
+    // Manual entry pins the value and disables auto-calibration.
+    window.api.jtcatSetAudioLatencyMs({ ms, auto: false });
+    jtcatAudioLatencyMsEl.classList.remove('jtcat-auto');
+  });
+}
+if (jtcatAudioLatencyAutoBtn) {
+  jtcatAudioLatencyAutoBtn.addEventListener('click', function() {
+    window.api.jtcatSetAudioLatencyMs({ ms: 0, auto: true });
+    jtcatAudioLatencyMsEl.classList.add('jtcat-auto');
+  });
+}
+// Live updates from the engine's auto-calibration loop — paint the input
+// without disturbing the manual-vs-auto flag.
+if (window.api.onJtcatAudioLatency) {
+  window.api.onJtcatAudioLatency(function(payload) {
+    if (!jtcatAudioLatencyMsEl) return;
+    if (typeof payload.ms === 'number') {
+      jtcatAudioLatencyMsEl.value = String(payload.ms);
+    }
+    if (payload.auto) jtcatAudioLatencyMsEl.classList.add('jtcat-auto');
+  });
+}
+// JTCAT-panel FT8 Battle Royale comment input. Mirrors the Settings ⇄
+// Logbook ⇄ FT8BR comment field but lives here so the user can update
+// /team / /score etc. between QSOs without opening Settings. Hidden unless
+// FT8BR is enabled in Settings.
+const jtcatFt8brCommentEl = document.getElementById('jtcat-ft8br-comment');
+const jtcatFt8brCommentLabelEl = document.getElementById('jtcat-ft8br-comment-label');
+function syncFt8brCommentVisibility(enabled) {
+  if (!jtcatFt8brCommentLabelEl) return;
+  jtcatFt8brCommentLabelEl.style.display = enabled ? '' : 'none';
+}
+if (jtcatFt8brCommentEl) {
+  jtcatFt8brCommentEl.addEventListener('change', async function() {
+    await window.api.saveSettings({ ft8brComment: jtcatFt8brCommentEl.value });
+  });
+}
+// Hydrate from settings on load
+window.api.getSettings().then(function(s) {
+  if (jtcatHoldTxFreqEl) jtcatHoldTxFreqEl.checked = !!s.jtcatHoldTxFreq;
+  if (jtcatAudioLatencyMsEl) {
+    jtcatAudioLatencyMsEl.value = String(s.jtcatAudioLatencyMs || 0);
+    if (!s.jtcatAudioLatencyManual) jtcatAudioLatencyMsEl.classList.add('jtcat-auto');
+  }
+  if (jtcatFt8brCommentEl) {
+    jtcatFt8brCommentEl.value = s.ft8brComment || '';
+    syncFt8brCommentVisibility(s.enableFt8br === true);
+  }
+});
 jtcatTxSlotSelect.addEventListener('change', function() {
   window.api.jtcatSetTxSlot(jtcatTxSlotSelect.value);
 });
@@ -15085,6 +17605,22 @@ jtcatEnableTxBtn.addEventListener('click', function() {
 jtcatHaltTxBtn.addEventListener('click', function() {
   jtcatDisableTxUi();
   jtcatClearQso();
+});
+
+if (jtcatTuneBtn) {
+  jtcatTuneBtn.addEventListener('click', function() {
+    window.api.jtcatTuneToggle();
+  });
+}
+window.api.onJtcatTuneState(function(state) {
+  if (!jtcatTuneBtn) return;
+  if (state.active) {
+    jtcatTuneBtn.classList.add('active');
+    jtcatTuneBtn.textContent = 'Tune ' + state.secondsRemaining;
+  } else {
+    jtcatTuneBtn.classList.remove('active');
+    jtcatTuneBtn.textContent = 'Tune';
+  }
 });
 
 // CQ-only filter toggle
@@ -15221,8 +17757,8 @@ function onJtcatDecodeClick(e) {
 // --- QSO State Machine ---
 //
 // Two flows:
-//   CQ caller:   cq → cq-report → cq-rr73 → done
-//   Responder:   reply → r+report → 73 → done
+//   CQ caller:   cq -> cq-report -> cq-rr73 -> done
+//   Responder:   reply -> r+report -> 73 -> done
 //
 // Each phase has a direction (tx/rx) and a message template.
 
@@ -15547,7 +18083,13 @@ function renderJtcatQsoTracker() {
   var phases = q.mode === 'cq' ? QSO_PHASES_CQ : QSO_PHASES_REPLY;
 
   // Header
-  if (q.mode === 'cq') {
+  if (q.phase === 'waiting') {
+    // Station we called started a QSO with someone else \u2014 POTACAT is
+    // holding our reply until they're free (their next CQ or sign-off).
+    jtcatQsoLabel.textContent = '\u23f8 ' + q.call + ' is working '
+      + (q.waitingPartner ? q.waitingPartner : 'another station')
+      + ' \u2014 waiting to reply';
+  } else if (q.mode === 'cq') {
     jtcatQsoLabel.textContent = q.call ? 'CQ \u2192 ' + q.call : 'Calling CQ...';
   } else {
     jtcatQsoLabel.textContent = 'Reply \u2192 ' + q.call;
@@ -15566,6 +18108,8 @@ function renderJtcatQsoTracker() {
   if (q.mode === 'reply' && q.phase === 'r+report') currentIdx = 2;
   if (q.mode === 'reply' && q.phase === '73') currentIdx = 4;
   if (q.mode === 'reply' && q.phase === 'done') currentIdx = 5;
+  // 'waiting' holds at the reply step \u2014 stuck before sending our reply.
+  if (q.phase === 'waiting') currentIdx = 0;
 
   var html = '';
   for (var i = 0; i < phases.length; i++) {
@@ -15667,8 +18211,8 @@ var jtcatMap = null;
 var jtcatMapMarkers = L.layerGroup();  // station dot markers
 var jtcatMapArcs = L.layerGroup();     // animated QSO arcs
 var jtcatMapHome = null;
-var jtcatMapStations = {};  // callsign → {marker, grid, lat, lon, lastSeen}
-var jtcatMapQsos = {};      // "CALL1↔CALL2" → {arc, from, to, lastSeen, dir}
+var jtcatMapStations = {};  // callsign -> {marker, grid, lat, lon, lastSeen}
+var jtcatMapQsos = {};      // "CALL1↔CALL2" -> {arc, from, to, lastSeen, dir}
 var JTCAT_ARC_SEGMENTS = 32;
 
 function initJtcatMap() {
@@ -15791,12 +18335,12 @@ function jtcatMapDrawQsoArc(fromCall, toCall) {
   setTimeout(function() { jtcatAnimateArc(arc, fromCall, toCall, fromStn, toStn, color); }, 0);
 }
 
-// Animate the arc's dash to flow from transmitter → receiver
+// Animate the arc's dash to flow from transmitter -> receiver
 function jtcatAnimateArc(arc, fromCall, toCall, fromStn, toStn, color) {
   var el = arc.getElement();
   if (!el) return;
   el.style.stroke = color;
-  // Determine if the arc's geometry goes from→to or to→from
+  // Determine if the arc's geometry goes from->to or to->from
   // Arc points always go from sorted-first to sorted-second
   var sorted = [fromCall, toCall].sort();
   var forward = sorted[0] === fromCall; // true = SVG path goes in TX direction
@@ -15901,7 +18445,7 @@ function jtcatWaterfallLoop() {
     var binIdx = Math.floor(x * passbandBins / w);
     var val = freqData[binIdx]; // 0–255
 
-    // Color map: dark blue → cyan → yellow → red → white
+    // Color map: dark blue -> cyan -> yellow -> red -> white
     var norm = val / 255;
     var r, g, b;
     if (norm < 0.2) {
@@ -16084,6 +18628,31 @@ window.api.onJtcatStatus(function(data) {
 var jtcatTxAudioCtx = null;
 var jtcatTxPlaying = false;
 
+// enumerateDevices() is slow on Chromium (often 500–1000 ms on first call,
+// especially when there are many devices). The safety budget between
+// tx-start and source.start is only ~360 ms for FT8 (cycle 15s, audio
+// 13.14s, main's 200ms IPC delay), so calling it on every TX pushes
+// source.start past the engine's safety timeout and the FT8 envelope
+// gets cut off mid-transmit. Cache the deviceId→label lookup once and
+// refresh it lazily only when the lookup misses. K3SBP 2026-05-15.
+var _jtcatTxDeviceCache = { id: '', label: '', stamp: 0 };
+async function _resolveTxDeviceLabel(deviceId) {
+  if (!deviceId) return { label: '', found: false };
+  if (_jtcatTxDeviceCache.id === deviceId && _jtcatTxDeviceCache.label) {
+    return { label: _jtcatTxDeviceCache.label, found: true };
+  }
+  try {
+    var devices = await navigator.mediaDevices.enumerateDevices();
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].kind === 'audiooutput' && devices[i].deviceId === deviceId) {
+        _jtcatTxDeviceCache = { id: deviceId, label: devices[i].label || '(unnamed)', stamp: Date.now() };
+        return { label: _jtcatTxDeviceCache.label, found: true };
+      }
+    }
+  } catch {}
+  return { label: '', found: false };
+}
+
 async function playJtcatTxAudio(data) {
   var samplesArray = data.samples || data;
   var offsetMs = data.offsetMs || 0;
@@ -16102,11 +18671,15 @@ async function playJtcatTxAudio(data) {
     }
 
     // Route to the configured output device (DAX TX, USB soundcard, digirig, etc.)
+    var sinkApplied = false;
+    var sinkError = '';
     if (outputDeviceId && jtcatTxAudioCtx.setSinkId) {
       try {
         await jtcatTxAudioCtx.setSinkId(outputDeviceId);
+        sinkApplied = true;
       } catch (e) {
-        console.warn('[JTCAT] Could not set TX audio output device:', e.message);
+        sinkError = e.message || String(e);
+        console.warn('[JTCAT] Could not set TX audio output device:', sinkError);
       }
     }
 
@@ -16117,37 +18690,85 @@ async function playJtcatTxAudio(data) {
     var source = jtcatTxAudioCtx.createBufferSource();
     source.buffer = buffer;
     // TX Power gain node — attenuates FT8 tone to prevent ALC overdrive
-    var txGain = jtcatTxAudioCtx.createGain();
-    txGain.gain.value = jtcatTxGainLevel;
-    source.connect(txGain);
-    txGain.connect(jtcatTxAudioCtx.destination);
+    jtcatTxGainNode = jtcatTxAudioCtx.createGain();
+    jtcatTxGainNode.gain.value = jtcatTxGainLevel;
+    source.connect(jtcatTxGainNode);
+    jtcatTxGainNode.connect(jtcatTxAudioCtx.destination);
 
     var txDone = false;
     function finishTx() {
       if (txDone) return;
       txDone = true;
       jtcatTxPlaying = false;
+      jtcatTxGainNode = null;
       window.api.jtcatTxComplete();
       console.log('[JTCAT] TX audio playback complete');
     }
     source.onended = finishTx;
-    // Skip into the audio buffer for late-start TX so we stay within the cycle
-    var offsetSec = offsetMs / 1000;
-    var durationSec = buffer.duration - offsetSec;
-    if (durationSec > 0) {
-      source.start(0, offsetSec, durationSec);
-    } else {
-      source.start(0, offsetSec);
+    // Pad with leading silence so the FT8 envelope starts at slot+500ms,
+    // regardless of whether we fired at slot+0 (boundary TX) or slot+365ms
+    // (an Immediate TX after a late phone click). The previous "skip into
+    // the buffer by offsetSec" approach lost the leading Costas sync
+    // tones, which receivers need to acquire timing — K3SBP 2026-05-05:
+    // K8LDX never replied to a 365ms-late Immediate TX because the first
+    // 365ms of symbols (containing the start-of-message Costas array)
+    // were missing. Padding instead keeps the envelope intact and gives
+    // the rig PTT relay time to fully settle before audio starts.
+    var SLOT_AUDIO_START_MS = 500; // WSJT-X convention
+    var leadingDelaySec = Math.max(0, (SLOT_AUDIO_START_MS - offsetMs) / 1000);
+    var startTime = jtcatTxAudioCtx.currentTime + leadingDelaySec;
+    // Pinpoint diagnostic — log just before source.start so a hang/throw
+    // here vs. earlier in the function is unambiguous in the log.
+    window.api.jtcatLog('[JTCAT TX] starting buffer source: bufDur=' + buffer.duration.toFixed(2) +
+      's leadingDelay=' + leadingDelaySec.toFixed(3) + 's ctxState=' + jtcatTxAudioCtx.state);
+    try {
+      source.start(startTime, 0, buffer.duration);
+    } catch (e) {
+      window.api.jtcatLog('[JTCAT TX] source.start() THREW: ' + (e.message || String(e)) +
+        ' — radio will not transmit. Often means the AudioContext sink (DAX device) is in a bad state.');
+      throw e;
     }
-    // Safety: force TX complete if onended never fires (device glitch, etc.)
-    var safetyDur = Math.max(durationSec, buffer.duration) + 2;
-    setTimeout(function() {
-      if (!txDone) {
-        console.warn('[JTCAT] TX audio safety timeout — forcing tx-complete');
-        finishTx();
+    var totalPlaySec = leadingDelaySec + buffer.duration;
+
+    // Surface where the FT8 audio is actually going — AFTER source.start
+    // so the device-label enumeration (slow on Chromium first call) never
+    // blocks the TX hot path. The 360 ms budget between tx-start and
+    // source.start otherwise gets eaten and the safety timeout chops PTT
+    // mid-cycle. K3SBP 2026-05-15.
+    (function logTxDevice() {
+      if (!outputDeviceId) {
+        window.api.jtcatLog('[JTCAT TX] WARNING: no output device configured — FT8 audio plays to system default. Set "Audio Output" in Settings to your DAX TX (Flex) or rig USB CODEC.');
+        return;
       }
-    }, safetyDur * 1000);
-    console.log('[JTCAT] TX audio playing, samples=' + samples.length + ', bufDur=' + buffer.duration.toFixed(2) + 's, offset=' + offsetSec.toFixed(1) + 's, dur=' + durationSec.toFixed(1) + 's, device:', outputDeviceId || 'default');
+      if (!sinkApplied) {
+        window.api.jtcatLog('[JTCAT TX] WARNING: setSinkId failed (' + sinkError + ') — FT8 audio is on system default, radio will NOT transmit. The saved device is stale or missing. Flex users: make sure the DAX program is running with TX1 mapped to your slice, then re-select the device in Settings.');
+        return;
+      }
+      _resolveTxDeviceLabel(outputDeviceId).then(function(r) {
+        if (r.found) {
+          window.api.jtcatLog('[JTCAT TX] Output device: ' + r.label);
+        } else {
+          window.api.jtcatLog('[JTCAT TX] Output device: (label unresolved, sink applied) id=' + outputDeviceId.slice(0, 12) + '…');
+        }
+      });
+    })();
+
+    // Fire tx-complete based on the AudioContext clock + small grace,
+    // not onended. On Web Audio sinks with deep output buffers (WebRTC-
+    // routed devices, USB CODECs with large jitter buffers) onended can
+    // lag 1–2s after the audio actually finishes playing. That extra
+    // PTT-on time bleeds carrier into the next slot — observed by the
+    // mobile dev as a missed responder reply when the rig's TX→RX
+    // changeover transient stranded the decoder's Costas sync (K3SBP
+    // 2026-05-04, FT8 to WV4F).
+    // 150 ms grace lets the rig push the last FT8 symbols out before
+    // PTT releases — short enough that the next slot's RX gets a clean
+    // start. onended remains as a fast-path if it fires earlier.
+    var GRACE_MS = 150;
+    setTimeout(function() {
+      if (!txDone) finishTx();
+    }, totalPlaySec * 1000 + GRACE_MS);
+    console.log('[JTCAT] TX audio playing, samples=' + samples.length + ', bufDur=' + buffer.duration.toFixed(2) + 's, offsetMs=' + offsetMs + ' leadingDelay=' + leadingDelaySec.toFixed(3) + 's totalPlay=' + totalPlaySec.toFixed(2) + 's, device:', outputDeviceId || 'default');
   } catch (err) {
     jtcatTxPlaying = false;
     window.api.jtcatTxComplete();
@@ -16158,6 +18779,44 @@ async function playJtcatTxAudio(data) {
 window.api.onJtcatTxAudio(function(data) {
   playJtcatTxAudio(data);
 });
+
+// --- JTCAT Tune (steady-tone for power/ALC tuning) ---
+// Re-uses the same AudioContext + sinkId as FT8 TX audio so the tone exits
+// through the rig USB CODEC the user already configured for FT8.
+var jtcatTuneOsc = null;
+var jtcatTuneGain = null;
+async function startJtcatTuneAudio() {
+  try {
+    var s = await window.api.getSettings();
+    var outputDeviceId = s.remoteAudioOutput || '';
+    if (!jtcatTxAudioCtx || jtcatTxAudioCtx.state === 'closed') {
+      jtcatTxAudioCtx = new AudioContext({ sampleRate: 12000 });
+    }
+    if (jtcatTxAudioCtx.state === 'suspended') await jtcatTxAudioCtx.resume();
+    if (outputDeviceId && jtcatTxAudioCtx.setSinkId) {
+      try { await jtcatTxAudioCtx.setSinkId(outputDeviceId); } catch {}
+    }
+    stopJtcatTuneAudio();
+    jtcatTuneOsc = jtcatTxAudioCtx.createOscillator();
+    jtcatTuneOsc.type = 'sine';
+    // 1500 Hz matches WSJT-X's tune tone — sits in the middle of an SSB
+    // passband regardless of which sideband is active.
+    jtcatTuneOsc.frequency.value = 1500;
+    jtcatTuneGain = jtcatTxAudioCtx.createGain();
+    jtcatTuneGain.gain.value = jtcatTxGainLevel;
+    jtcatTuneOsc.connect(jtcatTuneGain);
+    jtcatTuneGain.connect(jtcatTxAudioCtx.destination);
+    jtcatTuneOsc.start();
+  } catch (err) {
+    console.error('[JTCAT] Tune audio start failed:', err.message || err);
+  }
+}
+function stopJtcatTuneAudio() {
+  if (jtcatTuneOsc) { try { jtcatTuneOsc.stop(); } catch {} try { jtcatTuneOsc.disconnect(); } catch {} jtcatTuneOsc = null; }
+  if (jtcatTuneGain) { try { jtcatTuneGain.disconnect(); } catch {} jtcatTuneGain = null; }
+}
+window.api.onJtcatTuneAudioStart(function() { startJtcatTuneAudio(); });
+window.api.onJtcatTuneAudioStop(function() { stopJtcatTuneAudio(); });
 
 var jtcatIsTx = false;
 window.api.onJtcatTxStatus(function(data) {
@@ -16176,7 +18835,8 @@ window.api.onJtcatTxStatus(function(data) {
 window.api.onJtcatStartForRemote(function() {
   console.log('[JTCAT] Remote requested audio start');
   jtcatRemoteActive = true;
-  if (!jtcatAudioCtx) startJtcatAudio();
+  // Always restart audio — previous stream may be stale after phone disconnect/reconnect
+  startJtcatAudio();
 });
 window.api.onJtcatStopForRemote(function() {
   console.log('[JTCAT] Remote requested audio stop');
@@ -16202,5 +18862,141 @@ window.api.onJtcatStopForRemote(function() {
         ticking = false;
       });
     }
+  });
+})();
+
+// =============================================================================
+// WebSDR / KiwiSDR station picker — populates Settings → WebSDR slots from
+// the curated directory in lib/sdr-directory.js. Manual entry still works
+// for any station not in the list (the directory's just a quick-pick).
+// =============================================================================
+(function initKiwiPicker() {
+  const dialog = document.getElementById('kiwi-picker-dialog');
+  if (!dialog) return; // markup not present (older builds)
+  const list = document.getElementById('kiwi-picker-list');
+  const slotLabel = document.getElementById('kiwi-picker-slot-label');
+  const closeBtn = document.getElementById('kiwi-picker-close');
+  const regionFilter = document.getElementById('kiwi-picker-region');
+  const coverageFilter = document.getElementById('kiwi-picker-coverage');
+  const searchInput = document.getElementById('kiwi-picker-search');
+
+  // Active slot we're filling. Set when a Browse button is clicked.
+  let targetSlot = 1;
+
+  // Cache the directory after first fetch so repeated opens are instant.
+  // The IPC round-trip is fine for the first click but we don't need to
+  // do it every time the user changes a filter.
+  let stationsCache = null;
+  async function loadStations() {
+    if (stationsCache) return stationsCache;
+    try {
+      stationsCache = (await window.api.getSdrDirectory()) || [];
+    } catch (err) {
+      console.error('[kiwi-picker] getSdrDirectory failed:', err);
+      stationsCache = [];
+    }
+    return stationsCache;
+  }
+
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function matchesFilters(station) {
+    const region = regionFilter.value;
+    const coverage = coverageFilter.value;
+    const q = searchInput.value.trim().toLowerCase();
+    if (region && station.region !== region) return false;
+    if (coverage === 'HF' && /VHF|UHF/i.test(station.coverage) && !/HF/i.test(station.coverage)) return false;
+    if (coverage === 'VHF' && !/VHF|UHF/i.test(station.coverage)) return false;
+    if (q && !(`${station.label} ${station.location} ${station.host} ${station.notes || ''}`.toLowerCase().includes(q))) return false;
+    return true;
+  }
+
+  function render() {
+    const stations = stationsCache || [];
+    const matches = stations.filter(matchesFilters);
+    if (matches.length === 0) {
+      list.innerHTML = '<div class="kiwi-empty">No stations match those filters. Try widening them, or use the directory links below the slots to find more.</div>';
+      return;
+    }
+    // Group: Recommended first, then by region.
+    const groups = new Map();
+    const recommended = matches.filter((s) => s.recommended);
+    if (recommended.length) groups.set('★ Recommended', recommended);
+    for (const s of matches) {
+      if (s.recommended) continue;
+      const key = s.region || 'Other';
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(s);
+    }
+    const html = [];
+    for (const [section, items] of groups) {
+      html.push(`<div class="kiwi-section">${escapeHtml(section)}</div>`);
+      for (const s of items) {
+        html.push(`
+          <div class="kiwi-station-row${s.recommended ? ' recommended' : ''}">
+            <div class="kiwi-station-meta">
+              <div class="kiwi-station-name">${escapeHtml(s.label)}${s.recommended ? '<span class="kiwi-recommend-badge">Recommended</span>' : ''}</div>
+              <div class="kiwi-station-loc">${escapeHtml(s.location)} &middot; ${escapeHtml(s.coverage)}</div>
+              <div class="kiwi-station-tech">${escapeHtml(s.host)}:${s.port} &middot; ${escapeHtml(s.type)}</div>
+              ${s.notes ? `<div class="kiwi-station-notes">${escapeHtml(s.notes)}</div>` : ''}
+            </div>
+            <button class="kiwi-use-btn" data-host="${escapeHtml(s.host)}" data-port="${s.port}" data-label="${escapeHtml(s.label)}">Use &rarr;</button>
+          </div>`);
+      }
+    }
+    list.innerHTML = html.join('');
+  }
+
+  // Use-button click — fill the target slot's inputs and close the dialog.
+  list.addEventListener('click', (e) => {
+    const btn = e.target.closest('.kiwi-use-btn');
+    if (!btn) return;
+    const host = btn.dataset.host;
+    const port = btn.dataset.port;
+    const label = btn.dataset.label;
+    const labelInput = document.getElementById(`set-kiwi-label-${targetSlot}`);
+    const hostInput = document.getElementById(`set-kiwi-host-${targetSlot}`);
+    if (labelInput) labelInput.value = label;
+    if (hostInput) hostInput.value = `${host}:${port}`;
+    // Trigger 'change' / 'input' so any save-on-change handlers run.
+    if (labelInput) labelInput.dispatchEvent(new Event('input', { bubbles: true }));
+    if (hostInput) hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+    dialog.close();
+  });
+
+  // Filter inputs trigger re-render.
+  for (const el of [regionFilter, coverageFilter]) el.addEventListener('change', render);
+  searchInput.addEventListener('input', render);
+
+  closeBtn.addEventListener('click', () => dialog.close());
+  // Click backdrop to dismiss (the <dialog> ::backdrop pseudo-element).
+  dialog.addEventListener('click', (e) => { if (e.target === dialog) dialog.close(); });
+
+  // Wire up the Browse buttons next to each slot.
+  document.querySelectorAll('.kiwi-browse-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      targetSlot = parseInt(btn.dataset.slot, 10) || 1;
+      slotLabel.textContent = `(slot ${targetSlot})`;
+      // Reset filters each time so the user always sees the full list initially.
+      regionFilter.value = '';
+      coverageFilter.value = '';
+      searchInput.value = '';
+      // Fetch directory from main (sandboxed preload can't load Node modules
+      // directly). Cached after the first call.
+      await loadStations();
+      render();
+      // showModal() can fail when a parent <dialog> is already modal in some
+      // older Chromium builds. Fall back to non-modal show() — same effect
+      // for our purposes (the picker is on top, click-outside still closes).
+      try {
+        dialog.showModal();
+      } catch (err) {
+        console.warn('[kiwi-picker] showModal failed, falling back to show():', err);
+        try { dialog.show(); } catch (e2) { console.error('[kiwi-picker] show also failed:', e2); }
+      }
+      try { searchInput.focus(); } catch {}
+    });
   });
 })();

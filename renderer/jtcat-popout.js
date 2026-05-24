@@ -28,10 +28,14 @@
   var jpRxFreqHz = 1500;
   var myCallsign = '';
   var myGrid = '';
-  var stations = {};   // callsign → {marker, grid, lat, lon, lastSeen}
-  var qsoArcs = {};    // "A↔B" → {arc, from, to, lastSeen}
+  var stations = {};   // callsign -> {marker, grid, lat, lon, lastSeen}
+  var qsoArcs = {};    // "A↔B" -> {arc, from, to, lastSeen}
   var ARC_SEGMENTS = 32;
-  var qrzCache = {};   // callsign → {name, fetched}
+  var qrzCache = {};   // callsign -> {name, fetched}
+  // Map of UPPERCASE callsign -> {isNewPark, reference} for calls currently
+  // visible in POTACAT's main filtered spot list. Pushed from main renderer
+  // on each render(); drives the .jp-spotted / .jp-new-park row classes.
+  var spottedCalls = new Map();
 
   // Load settings
   window.api.getSettings().then(function(s) {
@@ -56,11 +60,23 @@
   var cycleEl = document.getElementById('jp-cycle');
   var countdownEl = document.getElementById('jp-countdown');
   var syncEl = document.getElementById('jp-sync');
+  var utcClockEl = document.getElementById('jp-utc-clock');
+
+  // UTC clock — updates every second
+  function updateUtcClock() {
+    var now = new Date();
+    var d = now.toISOString().slice(0, 10);
+    var t = now.toISOString().slice(11, 19);
+    utcClockEl.textContent = d + ' ' + t + 'Z';
+  }
+  updateUtcClock();
+  setInterval(updateUtcClock, 1000);
   var cqFilterBtn = document.getElementById('jp-cq-filter');
   var wantedFilterBtn = document.getElementById('jp-wanted-filter');
   var cqBtn = document.getElementById('jp-cq');
   var enableTxBtn = document.getElementById('jp-enable-tx');
   var haltTxBtn = document.getElementById('jp-halt-tx');
+  var tuneBtn = document.getElementById('jp-tune');
   var txMsgEl = document.getElementById('jp-tx-msg');
   var rxTxEl = document.getElementById('jp-rx-tx');
   var txFreqLabel = document.getElementById('jp-tx-freq-label');
@@ -246,7 +262,7 @@
     el.style.stroke = color;
     // Arc geometry is always drawn from fromStn to toStn.
     // But we reuse the same polyline (keyed by sorted callsigns), so the
-    // underlying point order might not match the current from→to direction.
+    // underlying point order might not match the current from->to direction.
     // Compare the first point of the polyline with fromStn's position to
     // determine if the polyline direction matches the intended direction.
     var fromStn = stations[fromCall];
@@ -321,7 +337,14 @@
     var phases = q.mode === 'cq' ? QSO_PHASES_CQ : QSO_PHASES_REPLY;
 
     // Header
-    if (q.mode === 'cq') {
+    if (q.phase === 'waiting') {
+      // The station we called started a QSO with someone else \u2014 POTACAT is
+      // holding our reply until they're free again (their next CQ or their
+      // sign-off to the other station). K3SBP 2026-05-14.
+      qsoLabel.textContent = '\u23f8 ' + q.call + ' is working '
+        + (q.waitingPartner ? q.waitingPartner : 'another station')
+        + ' \u2014 waiting to reply';
+    } else if (q.mode === 'cq') {
       qsoLabel.textContent = q.call ? 'CQ \u2192 ' + q.call : 'Calling CQ...';
     } else {
       qsoLabel.textContent = 'Reply \u2192 ' + q.call;
@@ -338,6 +361,8 @@
     if (q.mode === 'reply' && q.phase === 'r+report') currentIdx = 2;
     if (q.mode === 'reply' && q.phase === '73') currentIdx = 4;
     if (q.mode === 'reply' && q.phase === 'done') currentIdx = 5;
+    // 'waiting' holds at the reply step \u2014 we're stuck before sending our reply.
+    if (q.phase === 'waiting') currentIdx = 0;
 
     var html = '';
     for (var i = 0; i < phases.length; i++) {
@@ -351,49 +376,92 @@
     qsoSteps.innerHTML = html;
   }
 
-  function onDecodeRowClick(d) {
-    var text = (d.text || '').toUpperCase();
+  // Decide the *next* TX message based on the CONTENT of a received decode.
+  // Standard FT8 sequence:
+  //   1. CQ <call> <grid>            (we hear)
+  //   2. <us> <them> <their grid>     (we hear, after our CQ)
+  //   3. <us> <them> <-SNR>           (we hear, signal report — no R prefix)
+  //   4. <us> <them> R<-SNR>          (we hear, R-rogered report — distinct from 3!)
+  //   5. <us> <them> RR73 / RRR
+  //   6. <us> <them> 73
+  //
+  // Old code conflated steps 3 and 4 (`R?[+-]\d{2}` matched both, lost the R)
+  // and treated step 2 (their grid reply) the same as a fresh CQ-reply,
+  // causing double-clicks on a stale step-2 message after we'd already
+  // advanced to send a signal report to roll the QSO back to step 2 (us
+  // sending grid again). Chris N4RDX 2026-04-29.
+  //
+  // Returns { step, call, theirGrid?, theirReport? } or null when the
+  // message isn't actionable (not a CQ, not addressed to us).
+  function inferReplyStep(decode, myCall) {
+    var text = (decode.text || '').toUpperCase();
     var parts = text.split(/\s+/);
-    if (text.startsWith('CQ ')) {
+    var me = (myCall || '').toUpperCase();
+
+    if (text.indexOf('CQ ') === 0) {
       var callIdx = 1;
       if (parts.length > 3 && parts[1].length <= 4 && !/[0-9]/.test(parts[1])) callIdx = 2;
       var call = parts[callIdx] || '';
-      var grid = parts[callIdx + 1] || '';
-      if (call) {
-        jpTxFreqHz = d.df || 1500;
-        jpRxFreqHz = d.df || 1500;
-        txFreqLabel.textContent = 'TX: ' + jpTxFreqHz + ' Hz';
-
-        console.log('[JTCAT popout] Reply to CQ:', call, grid, 'df:', d.df, 'slot:', d.slot);
-        // Add the CQ message to My Activity as the start of the QSO thread
-        addToMyActivity(d);
-        window.api.jtcatReply({ call: call, grid: grid, df: d.df || 1500, slot: d.slot, sliceId: d.sliceId });
-      }
-    } else if (parts.length >= 2) {
-      var toCall = parts[0], fromCall = parts[1], payload = (parts[2] || '');
-      // If this message is directed at me (toCall === myCallsign), pick up the QSO
-      if (toCall === myCallsign && fromCall) {
-        var grid = /^[A-R]{2}[0-9]{2}$/i.test(payload) ? payload : '';
-        var rptMatch = payload.match(/^R?([+-]\d{2})$/);
-        var hasRR73 = payload === 'RR73' || payload === 'RRR' || payload === '73';
-        jpTxFreqHz = d.df || 1500;
-        txFreqLabel.textContent = 'TX: ' + jpTxFreqHz + ' Hz';
-
-        console.log('[JTCAT popout] Pick up QSO with', fromCall, 'payload:', payload, 'df:', d.df);
-        window.api.jtcatReply({
-          call: fromCall, grid: grid, df: d.df || 1500, slot: d.slot,
-          report: rptMatch ? rptMatch[1] : undefined,
-          rr73: hasRR73 || undefined,
-          snr: d.db,
-        });
-      } else {
-        // Not directed at us — just set TX freq
-        jpTxFreqHz = d.df || 1500;
-        txFreqLabel.textContent = 'TX: ' + jpTxFreqHz + ' Hz';
-        window.api.jtcatSetTxFreq(jpTxFreqHz);
-
-      }
+      var theirGrid = parts[callIdx + 1] || '';
+      if (!call) return null;
+      return { step: 'reply-cq', call: call, theirGrid: theirGrid };
     }
+
+    if (parts.length >= 2 && me && parts[0] === me && parts[1]) {
+      var fromCall = parts[1];
+      var payload = parts[2] || '';
+
+      if (payload === 'RR73' || payload === 'RRR' || payload === '73') {
+        return { step: 'send-73', call: fromCall };
+      }
+      // Step 4: their R-prefixed report — we send RR73 next.
+      var rRpt = payload.match(/^R([+-]\d{2})$/);
+      if (rRpt) return { step: 'send-rr73', call: fromCall, theirReport: rRpt[1] };
+      // Step 3: plain signal report — we send R+ourReport next.
+      var plainRpt = payload.match(/^([+-]\d{2})$/);
+      if (plainRpt) return { step: 'send-r-report', call: fromCall, theirReport: plainRpt[1] };
+      // Step 2: they replied to our CQ with their grid — we send a signal report next.
+      if (/^[A-R]{2}[0-9]{2}$/i.test(payload)) {
+        return { step: 'send-report', call: fromCall, theirGrid: payload };
+      }
+      // Anything else directed at us — fall back to a fresh-reply pattern.
+      return { step: 'reply-cq', call: fromCall };
+    }
+
+    return null;
+  }
+
+  function onDecodeRowClick(d) {
+    var action = inferReplyStep(d, myCallsign);
+    if (!action) {
+      // Not a CQ, not addressed to us — just retune.
+      jpTxFreqHz = d.df || 1500;
+      txFreqLabel.textContent = 'TX: ' + jpTxFreqHz + ' Hz';
+      window.api.jtcatSetTxFreq(jpTxFreqHz);
+      return;
+    }
+
+    jpTxFreqHz = d.df || 1500;
+    jpRxFreqHz = d.df || 1500;
+    txFreqLabel.textContent = 'TX: ' + jpTxFreqHz + ' Hz';
+
+    console.log('[JTCAT popout]', action.step, '→', action.call, 'df:', d.df, 'slot:', d.slot, 'theirReport:', action.theirReport, 'theirGrid:', action.theirGrid);
+    if (action.step === 'reply-cq') addToMyActivity(d);
+
+    window.api.jtcatReply({
+      call: action.call,
+      df: d.df || 1500,
+      slot: d.slot,
+      sliceId: d.sliceId,
+      snr: d.db,
+      nextStep: action.step,
+      theirGrid: action.theirGrid,
+      theirReport: action.theirReport,
+      // Legacy fields for back-compat with any older main.js handler:
+      grid: action.theirGrid || '',
+      report: action.theirReport,
+      rr73: action.step === 'send-73' || undefined,
+    });
   }
 
   // --- Decode rendering ---
@@ -473,7 +541,13 @@
       var entityStr = d.entity ? '<span class="jp-entity">' + esc(d.entity) + '</span>' : '';
 
       var row = document.createElement('div');
-      row.className = 'jp-row' + (isCq ? ' jp-cq' : '') + (isDirected ? ' jp-directed' : '') + (isWanted ? ' jp-wanted' : '') + (d.watched ? ' jp-watched' : '');
+      // Spot-list highlight — match on the decoded DX call. isNewPark bumps
+      // the styling from a subtle stripe to a stronger green tint so the op
+      // can spot unworked parks at a glance during multi-slice operating.
+      var spotMatch = d.call ? spottedCalls.get(String(d.call).toUpperCase()) : null;
+      var spotClass = spotMatch ? (spotMatch.isNewPark ? ' jp-new-park' : ' jp-spotted') : '';
+      row.className = 'jp-row' + (isCq ? ' jp-cq' : '') + (isDirected ? ' jp-directed' : '') + (isWanted ? ' jp-wanted' : '') + (d.watched ? ' jp-watched' : '') + spotClass;
+      if (spotMatch && spotMatch.reference) row.title = 'Spotted at ' + spotMatch.reference + (spotMatch.isNewPark ? ' (new park)' : '');
       var dtStr = d.dt != null ? (d.dt >= 0 ? '+' : '') + d.dt.toFixed(1) : '';
       // Band badge for multi-slice decodes
       var bandBadge = '';
@@ -525,6 +599,43 @@
     syncEl.textContent = 'Sync: OK';
     syncEl.classList.add('jtcat-synced');
   });
+
+  // Spot-list highlight push from the main renderer. Rebuild the Map, then
+  // re-tag already-rendered rows in place so existing decodes recolor
+  // instantly when the user flips a filter in the main spot table.
+  if (window.api.onJtcatSpotsHighlight) {
+    window.api.onJtcatSpotsHighlight(function(data) {
+      spottedCalls.clear();
+      var calls = (data && data.calls) || [];
+      for (var i = 0; i < calls.length; i++) {
+        var c = calls[i];
+        if (!c || !c.call) continue;
+        spottedCalls.set(String(c.call).toUpperCase(), { isNewPark: !!c.isNewPark, reference: c.reference || '' });
+      }
+      // Repaint existing rows — iterate both band-activity and my-activity
+      // because both may hold matching decodes.
+      [bandActivity, myActivity].forEach(function(container) {
+        if (!container) return;
+        var rows = container.querySelectorAll('.jp-row');
+        rows.forEach(function(row) {
+          var msg = row.querySelector('.jp-msg');
+          if (!msg) return;
+          // Extract the DX call from the message (token 1 for CQ, token 1
+          // for direct — good enough heuristic for FT8/FT4 grammar).
+          var parts = (msg.textContent || '').trim().split(/\s+/);
+          var dxCall = '';
+          if (parts[0] === 'CQ') dxCall = parts[1] === 'DX' ? parts[2] : parts[1];
+          else dxCall = parts[1] || '';
+          if (!dxCall) { row.classList.remove('jp-spotted', 'jp-new-park'); return; }
+          var match = spottedCalls.get(dxCall.toUpperCase());
+          row.classList.toggle('jp-spotted', !!(match && !match.isNewPark));
+          row.classList.toggle('jp-new-park', !!(match && match.isNewPark));
+          if (match && match.reference) row.title = 'Spotted at ' + match.reference + (match.isNewPark ? ' (new park)' : '');
+          else if (!match) row.removeAttribute('title');
+        });
+      });
+    });
+  }
 
   window.api.onJtcatCycle(function(data) {
     if (data.mode === 'FT2') {
@@ -626,6 +737,11 @@
       enableTxBtn.classList.remove('active');
       enableTxBtn.textContent = 'Enable TX';
       txMsgEl.textContent = data.error || 'Error';
+      // Raise the same toast slot used for QSO-Logged success so the
+      // "TX stopped" event is visible without DevTools. Red variant
+      // distinguishes it from the green success toast. (K3SBP 2026-05-05:
+      // the retry-limit was previously only logged to console.)
+      showJtcatErrorToast(data.error || 'TX stopped');
       renderQsoTracker();
       return;
     } else {
@@ -633,8 +749,8 @@
       // Draw arc to QSO partner — direction based on current phase
       if (qsoState.call && myCallsign) {
         if (qsoState.grid) registerStation(qsoState.call, qsoState.grid);
-        // RX phases mean we just heard them → arc goes them→us
-        // TX phases mean we're about to send → arc goes us→them
+        // RX phases mean we just heard them -> arc goes them->us
+        // TX phases mean we're about to send -> arc goes us->them
         var rxPhases = { 'cq-reply': 1, 'cq-r+rpt': 1, 'rpt-rx': 1, 'rr73-rx': 1 };
         var theyAreSource = rxPhases[qsoState.phase];
         if (theyAreSource) {
@@ -682,9 +798,30 @@
   qsoToast.addEventListener('click', function() {
     if (qsoToastTimer) clearTimeout(qsoToastTimer);
     qsoToast.classList.remove('visible');
-    // Focus main POTACAT window — QSO log is there
-    window.api.focusMain();
+    qsoToast.classList.remove('error');
+    // Focus main POTACAT window — QSO log is there (only meaningful for
+    // the success toast; clicking an error toast just dismisses it).
+    if (!qsoToast.dataset.errorToast) window.api.focusMain();
+    delete qsoToast.dataset.errorToast;
   });
+
+  // Shared "TX stopped / something went wrong" toast. Reuses jp-qso-toast
+  // with the .error variant so we don't introduce a second floating UI
+  // element. Stays up longer than the success toast (8s vs 5s) since the
+  // user may need a moment to read why TX gave up.
+  function showJtcatErrorToast(message, sub) {
+    if (qsoToastTimer) clearTimeout(qsoToastTimer);
+    qsoToast.innerHTML = esc(message) +
+      (sub ? '<div class="jp-toast-sub">' + esc(sub) + '</div>' : '');
+    qsoToast.classList.add('visible');
+    qsoToast.classList.add('error');
+    qsoToast.dataset.errorToast = '1';
+    qsoToastTimer = setTimeout(function() {
+      qsoToast.classList.remove('visible');
+      qsoToast.classList.remove('error');
+      delete qsoToast.dataset.errorToast;
+    }, 8000);
+  }
 
   // --- Countdown timer ---
   setInterval(function() {
@@ -877,7 +1014,7 @@
   });
 
   // Multi-slice audio capture state
-  var multiAudioStreams = new Map(); // sliceId → { ctx, stream, processor }
+  var multiAudioStreams = new Map(); // sliceId -> { ctx, stream, processor }
 
   async function startMultiAudio() {
     stopMultiAudio();
@@ -1127,7 +1264,7 @@
         for (var x = 0; x < w; x++) {
           var binIdx = Math.floor(x * useBins / w);
           var val = bins[binIdx];
-          // Color: dark blue → cyan → yellow → red
+          // Color: dark blue -> cyan -> yellow -> red
           var r, g, b;
           if (val < 85) { r = 0; g = 0; b = Math.floor(val * 2); }
           else if (val < 170) { r = 0; g = Math.floor((val - 85) * 3); b = 170; }
@@ -1165,6 +1302,20 @@
     enableTxBtn.textContent = 'Enable TX';
     window.api.jtcatCancelQso();
     txMsgEl.textContent = '--';
+  });
+
+  if (tuneBtn) {
+    tuneBtn.addEventListener('click', function() { window.api.jtcatTuneToggle(); });
+  }
+  window.api.onJtcatTuneState(function(state) {
+    if (!tuneBtn) return;
+    if (state.active) {
+      tuneBtn.classList.add('active');
+      tuneBtn.textContent = 'Tune ' + state.secondsRemaining;
+    } else {
+      tuneBtn.classList.remove('active');
+      tuneBtn.textContent = 'Tune';
+    }
   });
 
   qsoCancelBtn.addEventListener('click', function() {
@@ -1238,7 +1389,7 @@
     if (bandBtn) selectBand(bandBtn, false);
     window.api.jtcatStart(modeSelect.value);
     // Start audio capture directly in the popout window
-    startPopoutAudio(s.remoteAudioInput || '');
+    startPopoutAudio(s.remoteAudioInput || '', s.audioSource);
   });
 
   // Silence watchdog: engine detected 3+ cycles of zeros — restart audio capture
@@ -1246,7 +1397,7 @@
     window.api.onRestartPopoutAudio(async function() {
       console.log('[JTCAT popout] Silence watchdog — restarting audio capture');
       var s = await window.api.getSettings();
-      startPopoutAudio(s.remoteAudioInput || '');
+      startPopoutAudio(s.remoteAudioInput || '', s.audioSource);
     });
   }
 
@@ -1261,6 +1412,37 @@
   var popoutWaterfallAnim = null;
   var popoutQuietFreqFrame = 0;
   var popoutSpectrumFrame = 0;
+
+  // --- SmartSDR Direct: synthetic audio stream for the pop-out waterfall ---
+  // On "SmartSDR Direct" the pop-out's audio is VITA-49 dax_rx frames
+  // forwarded by main, not a Windows DAX device. Schedule them into a
+  // MediaStreamAudioDestinationNode and hand its .stream to
+  // startPopoutAudio() where getUserMedia's stream would go — the rest
+  // of the pipeline (gain, analyser, waterfall, worklet) is unchanged.
+  // Mirrors the main-window fix in app.js. K3SBP 2026-05-14.
+  var popoutVita49Ctx = null;
+  var popoutVita49Dest = null;
+  var popoutVita49NextPlay = 0;
+
+  if (window.api.onJtcatVita49Audio) {
+    window.api.onJtcatVita49Audio(function (frame) {
+      if (!popoutVita49Ctx || !popoutVita49Dest || !frame || !frame.pcm || !frame.pcm.length) return;
+      if (popoutVita49Ctx.state === 'suspended') popoutVita49Ctx.resume().catch(function () {});
+      var sr = frame.sampleRate || 24000;
+      var pcm = new Float32Array(frame.pcm);
+      var buf = popoutVita49Ctx.createBuffer(1, pcm.length, sr);
+      buf.getChannelData(0).set(pcm);
+      var src = popoutVita49Ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(popoutVita49Dest);
+      var now = popoutVita49Ctx.currentTime;
+      if (popoutVita49NextPlay < now || popoutVita49NextPlay > now + 0.5) {
+        popoutVita49NextPlay = now;
+      }
+      src.start(popoutVita49NextPlay);
+      popoutVita49NextPlay += pcm.length / sr;
+    });
+  }
 
   // RX Gain slider — persisted in localStorage
   var jpRxGain = document.getElementById('jp-rx-gain');
@@ -1308,26 +1490,46 @@
     popoutRxGainNode = null;
     if (popoutAudioCtx) { popoutAudioCtx.close().catch(function() {}); popoutAudioCtx = null; }
     if (popoutAudioStream) { popoutAudioStream.getTracks().forEach(function(t) { t.stop(); }); popoutAudioStream = null; }
+    // SmartSDR Direct synthetic-stream context — the frame handler no-ops
+    // once popoutVita49Ctx is null, cleanly stopping the synthetic feed.
+    if (popoutVita49Ctx) { popoutVita49Ctx.close().catch(function() {}); popoutVita49Ctx = null; }
+    popoutVita49Dest = null;
+    popoutVita49NextPlay = 0;
   }
 
-  async function startPopoutAudio(deviceId) {
+  async function startPopoutAudio(deviceId, audioSource) {
     // Clean up any stale audio state (e.g. after ECHOCAT used the same device)
     stopPopoutAudio();
     await new Promise(function(r) { setTimeout(r, 300); });
     try {
-      var constraints = {
-        channelCount: 1,
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      };
-      if (deviceId) constraints.deviceId = { exact: deviceId };
-      try {
-        popoutAudioStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
-      } catch (e) {
-        console.warn('[JTCAT popout] Configured input failed, using default:', e.message);
-        delete constraints.deviceId;
-        popoutAudioStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+      if (audioSource === 'smartsdr') {
+        // SmartSDR Direct: audio is the VITA-49 dax_rx stream that main
+        // forwards as 'jtcat-vita49-audio' frames. Build a synthetic
+        // MediaStream from those frames so everything below is unchanged
+        // from the getUserMedia path — only the source object differs.
+        popoutVita49Ctx = new AudioContext();
+        if (popoutVita49Ctx.state === 'suspended') {
+          try { await popoutVita49Ctx.resume(); } catch (e) { /* logged below if it bites */ }
+        }
+        popoutVita49Dest = popoutVita49Ctx.createMediaStreamDestination();
+        popoutVita49NextPlay = 0;
+        popoutAudioStream = popoutVita49Dest.stream;
+        console.log('[JTCAT popout] Audio source: SmartSDR Direct (VITA-49 dax_rx)');
+      } else {
+        var constraints = {
+          channelCount: 1,
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        };
+        if (deviceId) constraints.deviceId = { exact: deviceId };
+        try {
+          popoutAudioStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+        } catch (e) {
+          console.warn('[JTCAT popout] Configured input failed, using default:', e.message);
+          delete constraints.deviceId;
+          popoutAudioStream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+        }
       }
       popoutAudioCtx = new AudioContext();
       if (popoutAudioCtx.state === 'suspended') await popoutAudioCtx.resume();

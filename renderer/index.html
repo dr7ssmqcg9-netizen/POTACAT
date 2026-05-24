@@ -45,53 +45,78 @@
         <div class="multi-dropdown-menu">
           <label class="multi-dropdown-item"><input type="checkbox" value="all" checked> All</label>
           <label class="multi-dropdown-item"><input type="checkbox" value="radio"> Radio</label>
-          <label class="multi-dropdown-item"><input type="checkbox" value="CW"> CW</label>
           <label class="multi-dropdown-item"><input type="checkbox" value="SSB"> SSB</label>
-          <label class="multi-dropdown-item"><input type="checkbox" value="FT8"> FT8</label>
-          <label class="multi-dropdown-item"><input type="checkbox" value="FT4"> FT4</label>
-          <label class="multi-dropdown-item"><input type="checkbox" value="FT2"> FT2</label>
+          <label class="multi-dropdown-item"><input type="checkbox" value="CW"> CW</label>
+          <label class="multi-dropdown-item"><input type="checkbox" value="FT"> FT8/4/2</label>
           <label class="multi-dropdown-item"><input type="checkbox" value="FM"> FM</label>
-          <label class="multi-dropdown-item"><input type="checkbox" value="RTTY"> RTTY</label>
           <label class="multi-dropdown-item"><input type="checkbox" value="FREEDV"> FreeDV</label>
+          <label class="multi-dropdown-item"><input type="checkbox" value="JS8"> JS8</label>
+          <label class="multi-dropdown-item"><input type="checkbox" value="RTTY"> RTTY</label>
+          <label class="multi-dropdown-item"><input type="checkbox" value="PSK31"> PSK31</label>
         </div>
       </div>
       <div class="multi-dropdown" id="spots-dropdown">
         <button class="multi-dropdown-btn" type="button" id="spots-btn">Spots</button>
         <div class="spots-dropdown-panel">
-          <div class="spots-panel-section-label">Spot Sources</div>
-          <label class="spots-toggle"><input type="checkbox" id="spots-pota"> <span style="color:#4ecca3">POTA</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-sota"> <span style="color:#f0a500">SOTA</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-wwff"> <span style="color:#26a69a">WWFF</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-llota"> <span style="color:#42a5f5">LLOTA</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-cluster"> <span style="color:#e040fb">DX Cluster</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-cwspots"> <span style="color:#ffd740">CW Spots</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-rbn"> <span style="color:#00bcd4">RBN</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-pskr"> <span style="color:#ff6b6b">FreeDV</span></label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-dxe" checked> DX Expeditions</label>
-          <div class="spots-panel-divider"></div>
-          <div class="spots-panel-section-label">Filters</div>
-          <label class="spots-toggle"><input type="checkbox" id="spots-hide-worked"> Hide worked stations</label>
-          <label class="spots-toggle" id="spots-hide-parks-label"><input type="checkbox" id="spots-hide-parks"> Hide worked parks</label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-hide-oob"> Hide out-of-band</label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-hide-qrt" checked> Hide QRT spots</label>
-          <label class="spots-toggle"><input type="checkbox" id="spots-show-hidden"> Show hidden spots <span id="spots-hidden-count" class="spots-hidden-badge hidden">0</span></label>
-          <div class="spots-panel-divider"></div>
-          <div class="spots-panel-section-label">Region</div>
-          <div id="continent-filter" class="multi-dropdown-menu" style="position:static;box-shadow:none;background:transparent;padding:0;">
-            <label class="multi-dropdown-item"><input type="checkbox" value="all" checked> All</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="AF"> Africa</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="AS"> Asia</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="EU"> Europe</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="NA"> North America</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="OC"> Oceania</label>
-            <label class="multi-dropdown-item"><input type="checkbox" value="SA"> South America</label>
+          <!-- Top-level category list. Each category reveals a flyout submenu
+               on hover/focus. IDs on inner checkboxes are preserved so all
+               existing app.js wiring keeps working. -->
+          <div class="spots-category">
+            <span class="spots-category-label">Spot Sources</span>
+            <span class="spots-category-arrow">&#x25B8;</span>
+            <div class="spots-submenu">
+              <label class="spots-toggle"><input type="checkbox" id="spots-pota"> <span style="color:#4ecca3">POTA</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-sota"> <span style="color:#f0a500">SOTA</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-wwff"> <span style="color:#26a69a">WWFF</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-llota"> <span style="color:#42a5f5">LLOTA</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-tiles"> <span style="color:#ab47bc">Tiles</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-cluster"> <span style="color:#e040fb">DX Cluster</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-cwspots"> <span style="color:#ffd740">CW Spots</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-rbn"> <span style="color:#00bcd4">RBN</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-pskr"> <span style="color:#ff6b6b">FreeDV</span></label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-dxe" checked> DX Expeditions</label>
+            </div>
           </div>
-          <div class="spots-panel-divider" id="spots-events-divider"></div>
-          <div class="spots-panel-section-label" id="spots-events-label">Events &amp; Awards</div>
-          <div id="spots-events-container"></div>
-          <div class="spots-toggle" style="display:flex;align-items:center;justify-content:space-between;">
-            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="spots-dxcc"> DXCC Tracker</label>
-            <button type="button" id="dxcc-board-btn" class="event-overlay-btn" style="font-size:10px;padding:1px 6px;">Board</button>
+          <div class="spots-category">
+            <span class="spots-category-label">Filters</span>
+            <span class="spots-category-arrow">&#x25B8;</span>
+            <div class="spots-submenu">
+              <label class="spots-toggle"><input type="checkbox" id="spots-hide-worked"> Hide worked stations</label>
+              <label class="spots-toggle" id="spots-hide-parks-label"><input type="checkbox" id="spots-hide-parks"> Hide worked parks</label>
+              <label class="spots-toggle" id="spots-hide-callref-label" title="Hide a spot only if you've already worked the same call AT THE SAME park today on the same band/mode. A roving activator at a new park stays visible."><input type="checkbox" id="spots-hide-callref"> Hide worked CALL+park combos</label>
+              <label class="spots-toggle" id="spots-prioritize-new-label"><input type="checkbox" id="spots-prioritize-new"> Show NEW parks at top</label>
+              <label class="spots-toggle" id="spots-strict-atno-label" title="Mark parks NEW unless they're in your imported POTA hunter CSV. Local-only QSOs that haven't reached pota.app won't suppress the NEW flag (K0OTC)."><input type="checkbox" id="spots-strict-atno"> Strict ATNO (POTA-credited only)</label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-hide-oob"> Hide out-of-band</label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-hide-qrt" checked> Hide QRT spots</label>
+              <label class="spots-toggle"><input type="checkbox" id="spots-show-hidden"> Show hidden spots <span id="spots-hidden-count" class="spots-hidden-badge hidden">0</span></label>
+            </div>
+          </div>
+          <div class="spots-category">
+            <span class="spots-category-label">Region</span>
+            <span class="spots-category-arrow">&#x25B8;</span>
+            <div class="spots-submenu">
+              <div id="continent-filter" class="multi-dropdown-menu" style="position:static;box-shadow:none;background:transparent;padding:0;border:0;">
+                <label class="multi-dropdown-item"><input type="checkbox" value="all" checked> All</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="AF"> Africa</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="AS"> Asia</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="EU"> Europe</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="NA"> North America</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="OC"> Oceania</label>
+                <label class="multi-dropdown-item"><input type="checkbox" value="SA"> South America</label>
+              </div>
+            </div>
+          </div>
+          <div class="spots-category" id="spots-events-category">
+            <span class="spots-category-label" id="spots-events-label">Events &amp; Awards</span>
+            <span class="spots-category-arrow">&#x25B8;</span>
+            <div class="spots-submenu">
+              <div id="spots-events-container"></div>
+              <div class="spots-panel-divider" id="spots-events-divider"></div>
+              <div class="spots-toggle" style="display:flex;align-items:center;justify-content:space-between;">
+                <label style="display:flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" id="spots-dxcc"> DXCC Tracker</label>
+                <button type="button" id="dxcc-board-btn" class="event-overlay-btn" style="font-size:10px;padding:1px 6px;">Board</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -142,12 +167,14 @@
           </div>
           <div class="spots-panel-divider"></div>
           <label class="spots-toggle compact"><input type="checkbox" id="quick-hide-worked-parks"> Hide Worked Parks</label>
+          <button type="button" id="quick-import-logs-btn" class="settings-dropdown-link" style="font-size:11px;padding:4px 6px;margin:2px 0 4px;color:var(--text-secondary);" title="Import ADIF/SQLite logs from N3FJP, HRD, HAMRS, Log4OM, etc. — populates the Worked Parks filter">Import existing logs…</button>
           <label class="spots-toggle compact"><input type="checkbox" id="quick-show-meter" checked> S-Meter / SWR</label>
           <label class="spots-toggle compact"><input type="checkbox" id="quick-show-cw-macros"> CW Macros</label>
           <label class="spots-toggle compact"><input type="checkbox" id="quick-show-voice-macros"> Voice Macros</label>
           <div id="quick-rotor-divider" class="spots-panel-divider hidden"></div>
           <label id="quick-rotor-label" class="spots-toggle compact hidden"><input type="checkbox" id="quick-rotor"> PSTRotator</label>
           <div class="spots-panel-divider"></div>
+          <button type="button" id="report-bug-btn" class="settings-dropdown-link" style="color:#c24150;" title="Captures a verbose log and builds a bug report for Discord #bug-report">🐞 Report a Bug</button>
           <button type="button" id="open-settings-btn" class="settings-dropdown-link">Open Settings...</button>
         </div>
       </div>
@@ -160,9 +187,12 @@
           <button class="multi-dropdown-btn view-btn" type="button" id="views-btn">More &#x25BE;</button>
           <div class="multi-dropdown-menu" style="min-width:140px;">
             <button class="view-menu-item" id="view-jtcat-btn">JTCAT FT8</button>
+            <button class="view-menu-item" id="view-sstv-btn">SSTV</button>
+            <button class="view-menu-item" id="view-bandspread-btn">Bandspread</button>
             <button class="view-menu-item" id="view-rbn-btn">Propagation</button>
             <button class="view-menu-item" id="cluster-terminal-btn">Terminal</button>
             <button class="view-menu-item" id="view-directory-btn">SWL/HF Net Directory</button>
+            <button class="view-menu-item" id="view-conditions-btn" title="Open Solar &amp; Propagation Conditions in a new window">Conditions &#x2197;</button>
           </div>
         </div>
         <button id="vfo-popout-btn" class="view-btn" title="VFO — Frequency dial, keypad, modes, profiles">VFO</button>
@@ -171,6 +201,10 @@
     <div class="status-bar">
       <span id="utc-clock" class="utc-clock"></span>
       <span id="cat-status" class="status disconnected">CAT</span>
+      <!-- Split-mode indicator. Hidden by default; shown when settings.enableSplit
+           is true. Click to disable (asks for confirmation since some operators
+           do use split legitimately). KQ4MHD report 2026-04-30. -->
+      <span id="split-indicator" class="status hidden" style="background:#f0a500;color:#1a1a2e;font-weight:bold;cursor:pointer;" title="Split mode is ON — RX and TX are on different VFOs. Click to disable.">SPLIT</span>
       <span id="jtcat-tx-indicator" class="status hidden" style="background:#e94560;color:#fff;font-weight:bold;animation:tx-blink 1s ease-in-out infinite;">JTCAT TX</span>
       <span id="wsjtx-status" class="status disconnected hidden">WSJT-X</span>
       <span id="cw-keyer-status" class="status hidden" style="background:#b8860b;color:#fff;cursor:pointer;">CW</span>
@@ -279,8 +313,9 @@
       <input type="text" id="activator-grid" class="activator-grid" placeholder="Grid" maxlength="6" spellcheck="false" autocomplete="off" title="Park grid square (editable)">
       <span id="activator-park-extra" class="activator-park-extra hidden" title="Additional parks"></span>
       <div id="activator-crossref-wrap" class="activator-crossref-wrap hidden">
-        <button id="activator-crossref-toggle" class="activator-crossref-toggle" title="Cross-program references (WWFF, LLOTA)">X-Ref</button>
+        <button id="activator-crossref-toggle" class="activator-crossref-toggle" title="Cross-program references (SOTA, WWFF, LLOTA)">X-Ref</button>
         <div id="activator-crossref-popover" class="activator-crossref-popover hidden">
+          <div class="crossref-row"><label class="crossref-label">SOTA</label><input type="text" id="activator-crossref-sota" class="crossref-input" placeholder="W6/CT-001" maxlength="20" spellcheck="false" autocomplete="off"></div>
           <div class="crossref-row"><label class="crossref-label">WWFF</label><input type="text" id="activator-crossref-wwff" class="crossref-input" placeholder="KFF-1234" maxlength="20" spellcheck="false" autocomplete="off"></div>
           <div class="crossref-row"><label class="crossref-label">LLOTA</label><input type="text" id="activator-crossref-llota" class="crossref-input" placeholder="US-0001" maxlength="20" spellcheck="false" autocomplete="off"></div>
         </div>
@@ -404,10 +439,15 @@
             <canvas id="smeter-bar" width="120" height="14"></canvas>
             <span id="smeter-text" class="meter-val">—</span>
           </div>
-          <div class="meter-row">
-            <span class="meter-label">SWR</span>
+          <div class="meter-row" title="SWR is reported by the radio only while transmitting.">
+            <span class="meter-label">SWR<span class="meter-tx-hint">·TX</span></span>
             <canvas id="swr-bar" width="120" height="14"></canvas>
             <span id="swr-text" class="meter-val">—</span>
+          </div>
+          <div class="meter-row" title="ALC is reported by the radio only while transmitting.">
+            <span class="meter-label">ALC<span class="meter-tx-hint">·TX</span></span>
+            <canvas id="alc-bar" width="120" height="14"></canvas>
+            <span id="alc-text" class="meter-val">—</span>
           </div>
         </div>
         <!-- Floating CW Macro box — draggable -->
@@ -453,6 +493,7 @@
                 <th data-sort="spotTime" data-col="spotTime" id="time-header">Age</th>
                 <th data-sort="comments" data-col="comments">Comments</th>
                 <th class="no-sort" data-col="skip">Skip</th>
+                <th class="no-sort" data-col="hide">Hide</th>
               </tr>
             </thead>
             <tbody id="spots-body"></tbody>
@@ -468,6 +509,7 @@
           <button type="button" id="dx-command-send" class="dx-command-btn">Send</button>
         </div>
         <div id="banner-logger" class="banner-logger hidden">
+          <div id="bl-resize-handle" class="bl-resize-handle" title="Drag up/down to resize"></div>
           <select id="bl-type" class="bl-field bl-type" title="Log type">
             <option value="">Contact</option>
             <option value="pota">POTA</option>
@@ -477,6 +519,7 @@
           </select>
           <input type="text" id="bl-ref" class="bl-field bl-ref hidden" placeholder="Ref" maxlength="60" spellcheck="false" autocomplete="off" style="text-transform:uppercase;">
           <input type="text" id="bl-callsign" class="bl-field bl-callsign" placeholder="Callsign" maxlength="20" spellcheck="false" autocomplete="off" autocapitalize="characters">
+          <span id="bl-dupe" class="bl-dupe hidden" title="">DUPE</span>
           <input type="text" id="bl-name" class="bl-field bl-name" readonly tabindex="-1" placeholder="Name">
           <input type="text" id="bl-freq" class="bl-field bl-freq" placeholder="Freq MHz" maxlength="10" inputmode="numeric">
           <select id="bl-mode" class="bl-field bl-mode">
@@ -606,9 +649,23 @@
             <input type="number" id="jtcat-rx-freq" value="1500" min="100" max="3000" step="10">
             <span>Hz</span>
           </label>
+          <label class="jtcat-tx-label" title="When on, TX freq is pinned — auto-replies and the QSO state machine won't drag it to the responder's freq. RX still tracks them.">
+            <input type="checkbox" id="jtcat-hold-tx-freq"> Hold TX
+          </label>
+          <label class="jtcat-tx-label" id="jtcat-ft8br-comment-label" title="FT8 Battle Royale COMMENT field. Sent only on the FT8BR UDP packet — your normal logbook comment is unaffected. Use for /team, /score, etc. Hidden unless FT8BR is enabled in Settings → Logbook." style="display:none;">
+            BR:
+            <input type="text" id="jtcat-ft8br-comment" placeholder="/team Battle Cats" style="width:140px;">
+          </label>
+          <label class="jtcat-tx-label" title="Soundcard time delay calibration. Auto: derived from the median of decoded DTs (assumes most stations have NTP-tight clocks). Type a value to pin manually; clear (or click Auto) to re-enable adaptive tuning.">
+            Latency:
+            <input type="number" id="jtcat-audio-latency-ms" value="0" min="-3000" max="3000" step="100" style="width:64px;">
+            <span>ms</span>
+            <button type="button" id="jtcat-audio-latency-auto" class="jtcat-btn" style="padding:2px 8px;font-size:11px;" title="Re-enable auto-calibration">Auto</button>
+          </label>
           <button id="jtcat-call-cq" class="jtcat-btn jtcat-cq-btn">CQ</button>
           <button id="jtcat-enable-tx" class="jtcat-btn">Enable TX</button>
           <button id="jtcat-halt-tx" class="jtcat-btn jtcat-halt-btn">Halt TX</button>
+          <button id="jtcat-tune" class="jtcat-btn jtcat-tune-btn" title="WSJT-X-style 90s steady-tone tune (click again to stop early)">Tune</button>
           <button id="jtcat-log-qso" class="jtcat-btn">Log QSO</button>
         </div>
         <div class="jtcat-tx-message">
@@ -903,6 +960,7 @@
       <span id="conn-pskr-map" class="conn-pill hidden"><span class="conn-dot"></span> PSKReporter</span>
       <span id="conn-remote" class="conn-pill hidden"><span class="conn-dot"></span> Echo CAT</span>
       <span id="conn-cloud" class="conn-pill hidden"><span class="conn-dot"></span> Cloud</span>
+      <span id="conn-pota" class="conn-pill hidden" title="POTA.app sync"><span class="conn-dot"></span> POTA</span>
     </div>
     <!-- Settings tab bar -->
     <div class="settings-tab-bar">
@@ -959,6 +1017,7 @@
             <span class="help-text" style="display:block;margin-top:4px;">Get your API key from qrz.com &rarr; My Account &rarr; QRZ Logbook Settings</span>
             <div id="qrz-api-status" class="help-text" style="margin-top:4px;"></div>
             <button type="button" id="qrz-download-btn" style="margin-top:6px;padding:4px 12px;font-size:12px;">Download QRZ Logbook</button>
+            <button type="button" id="qrz-debug-dump-btn" style="margin-top:6px;margin-left:6px;padding:4px 12px;font-size:12px;" title="Save the raw QRZ response to a file in your Documents folder so the developer can diagnose download problems.">Save Raw Response (debug)</button>
             <span id="qrz-download-status" class="help-text" style="margin-left:8px;"></span>
           </div>
         </div>
@@ -986,6 +1045,26 @@
       </label>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-freedv"> FreeDV Digital Voice</label>
       <span class="help-text" style="margin-left:12px;display:block;">Enables FreeDV digital voice. Click a FreeDV spot to auto-decode; PTT encodes FreeDV. No extra setup — works over any SSB radio's USB audio.</span>
+      <label class="checkbox-label" style="margin-left:12px;"><input type="checkbox" id="set-freedv-use-data-mode" checked> Switch radio to DATA mode (DIGU/DIGL) for FreeDV</label>
+      <span class="help-text" style="margin-left:24px;display:block;">Uncheck for older Yaesu rigs (FTDX3000, FT-450, etc.) where DATA mode caps IF bandwidth at 2.4 kHz — FreeDV needs ~3 kHz. Off keeps the radio in plain USB/LSB; route USB CODEC audio at the rig.</span>
+      <label style="margin-left:12px;display:block;margin-top:6px;">FreeDV sideband:
+        <select id="set-freedv-force-sideband" style="margin-left:6px;">
+          <option value="">Auto (LSB &lt;10 MHz, USB &ge;10 MHz)</option>
+          <option value="upper">Always upper sideband (USB / DIGU)</option>
+          <option value="lower">Always lower sideband (LSB / DIGL)</option>
+        </select>
+      </label>
+      <span class="help-text" style="margin-left:24px;display:block;">Auto matches the band's voice convention. Override if your rig needs a specific sideband for FreeDV regardless of band &mdash; e.g. FTDX3000 operators who prefer wide USB on 40m.</span>
+      <label class="checkbox-label" style="margin-top:8px;"><input type="checkbox" id="set-enable-auto-sstv"> Auto-SSTV on idle</label>
+      <span class="help-text" style="margin-left:12px;display:block;">
+        When idle, automatically opens SSTV and decodes on 20m (day) or 40m (night) based on your grid square.
+        <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;">Timeout: <input type="number" id="set-auto-sstv-min" min="5" max="480" value="90" style="width:50px;font-size:12px;padding:2px 4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border-primary);border-radius:3px;text-align:center;"> min</label>
+      </span>
+      <label class="checkbox-label" style="margin-top:8px;"><input type="checkbox" id="set-enable-idle-pause" checked> Pause CAT polling when idle</label>
+      <span class="help-text" style="margin-left:12px;display:block;">
+        Lets the radio's screensaver kick in during long idle periods. Polling resumes automatically on any POTACAT activity.
+        <label style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;">Timeout: <input type="number" id="set-idle-pause-min" min="5" max="120" value="20" style="width:50px;font-size:12px;padding:2px 4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border-primary);border-radius:3px;text-align:center;"> min</label>
+      </span>
       </div>
     </fieldset>
     <!-- 2. Radio -->
@@ -1011,27 +1090,68 @@
           </select>
         </label>
         <span class="help-text" style="margin-bottom:8px;display:block;">Used in N1MM+ RadioInfo UDP broadcast. Set to 2 for a second radio in SO2R setups (FreqEZ, band decoders).</span>
-        <label class="radio-label"><input type="radio" name="radio-type" value="flex" checked> FlexRadio (SmartSDR)</label>
+        <label class="radio-label"><input type="radio" name="radio-type" value="flex" checked> FlexRadio</label>
         <div id="flex-config" class="radio-sub hidden">
-          <label>Slice: <select id="set-flex-slice">
-            <option value="5002">Slice A (TCP :5002)</option>
-            <option value="5003">Slice B (TCP :5003)</option>
-            <option value="5004">Slice C (TCP :5004)</option>
-            <option value="5005">Slice D (TCP :5005)</option>
-          </select></label>
-          <label>SmartSDR API Host:
-            <input type="text" id="set-flex-api-host" placeholder="127.0.0.1" value="" style="width:140px;">
+          <label>Radio IP:
+            <input type="text" id="set-flex-api-host" placeholder="192.168.1.50" value="" style="width:140px;">
           </label>
-          <span class="help-text" style="display:block;">IP of your FlexRadio for the SmartSDR API (ATU, NB, SWR, S-meter, CW keyer). Leave blank if SmartSDR runs on the same PC. Set to the radio's IP for direct connection (e.g. Flex 8600).</span>
+          <button type="button" id="flex-discover-btn" class="rig-action-btn" style="margin:4px 0;">Discover radio</button>
+          <span id="flex-discover-result" class="help-text" style="display:block;"></span>
+          <span class="help-text" style="display:block;">Your FlexRadio's IP address. POTACAT connects straight to the radio (port 4992) and works whether or not SmartSDR / AetherSDR is running. Find it in SmartSDR's status bar or under Settings &rarr; Network.</span>
+          <div id="flex-status" class="flex-status">&#9675; Not connected</div>
+          <label class="checkbox-label" style="margin-top:10px;">
+            <input type="checkbox" id="set-smartsdr-spots"> Show spots on the panadapter
+          </label>
+          <div id="smartsdr-config" class="radio-sub hidden">
+            <label>Max spot age (min):
+              <input type="number" id="set-smartsdr-max-age" min="0" max="120" value="15" style="width:60px;">
+            </label>
+            <label style="margin-left:8px;">Max spots:
+              <input type="number" id="set-smartsdr-max-spots" min="0" max="500" value="0" style="width:60px;">
+            </label>
+            <span class="help-text" style="display:block;">0 = no limit. Capping reduces audio dropouts on a Flex 6500.</span>
+          </div>
+          <label style="display:block;margin-top:10px;">Audio source:
+            <select id="set-audio-source" style="min-width:200px;">
+              <option value="dax">DAX (SmartSDR virtual driver)</option>
+              <option value="smartsdr">SmartSDR Direct (no DAX program)</option>
+            </select>
+          </label>
+          <span class="help-text" style="display:block;">SmartSDR Direct subscribes to Flex audio over UDP and bypasses the DAX program &mdash; useful when DAX gets stuck silent under RDP.</span>
+          <details id="flex-advanced" style="margin-top:10px;">
+            <summary>Advanced</summary>
+            <label style="margin-top:8px;">Legacy SmartSDR CAT slice:
+              <select id="set-flex-slice">
+                <option value="5002">Slice A (TCP :5002)</option>
+                <option value="5003">Slice B (TCP :5003)</option>
+                <option value="5004">Slice C (TCP :5004)</option>
+                <option value="5005">Slice D (TCP :5005)</option>
+              </select>
+            </label>
+            <span class="help-text" style="display:block;">POTACAT tunes the radio directly over the API. This routes tuning through SmartSDR-Win's Kenwood CAT shim (TCP 5002&ndash;5005) instead &mdash; a fallback only, and SmartSDR must be running.</span>
+          </details>
         </div>
         <label class="radio-label"><input type="radio" name="radio-type" value="tcpcat"> IP Radio (TCP CAT)</label>
         <div id="tcpcat-config" class="radio-sub hidden">
-          <span class="help-text" style="font-size:12px;">Connect to any radio with TCP CAT (Flex on custom port, Elecraft K4, etc.)</span>
+          <span class="help-text" style="font-size:12px;">Connect to any radio with TCP CAT — Flex on a custom port, or other radios that speak raw Kenwood-style ASCII over TCP with no authentication. For an Elecraft K4 over the network use "K4 Remote (network)" below instead — the K4 uses a different framed + authenticated protocol.</span>
           <label>Host:
             <input type="text" id="set-tcpcat-host" placeholder="127.0.0.1" value="127.0.0.1">
           </label>
           <label>Port:
             <input type="number" id="set-tcpcat-port" placeholder="5002" min="1" max="65535" value="5002">
+          </label>
+        </div>
+        <label class="radio-label"><input type="radio" name="radio-type" value="k4network"> K4 Remote (network)</label>
+        <div id="k4network-config" class="radio-sub hidden">
+          <span class="help-text" style="font-size:12px;">Reach an Elecraft K4 / K4D over the network using the radio's built-in remote protocol. Set a remote password in the K4's menu first. Port 9205 = plain TCP (password sent as SHA-384 hash). Port 9204 = TLS-PSK encrypted (recommended for connections over the public internet); password is used as the pre-shared key.</span>
+          <label>Host:
+            <input type="text" id="set-k4network-host" placeholder="k4.example.com">
+          </label>
+          <label>Port:
+            <input type="number" id="set-k4network-port" placeholder="9205" min="1" max="65535" value="9205">
+          </label>
+          <label>Password:
+            <input type="password" id="set-k4network-password" placeholder="(K4 remote password)">
           </label>
         </div>
         <label class="radio-label"><input type="radio" name="radio-type" value="serialcat"> Serial CAT (Kenwood)</label>
@@ -1073,9 +1193,11 @@
               <option value="0xA4">IC-705</option>
               <option value="0x98">IC-7610</option>
               <option value="0x88">IC-7100</option>
+              <option value="0x76">IC-7200</option>
               <option value="0x7A">IC-7600</option>
               <option value="0x8E">IC-7851</option>
               <option value="0xA2">IC-9700</option>
+              <option value="0x58">IC-706MKIIG</option>
             </select>
           </label>
           <label>Serial Port:
@@ -1096,6 +1218,67 @@
             <span id="icom-test-result" style="font-size:12px;"></span>
           </div>
           <span class="help-text" style="margin-top:6px;display:block;">For CW paddle keying via ECHOCAT, set your radio menu: SET > Connectors > USB SEND/Keying > USB Keying (CW) = DTR</span>
+        </div>
+        <label class="radio-label"><input type="radio" name="radio-type" value="civ-tcp"> Icom CI-V over TCP</label>
+        <div id="civ-tcp-config" class="radio-sub hidden">
+          <span class="help-text" style="font-size:12px;">Raw CI-V frames over TCP. Works with (a) the IC-7300 MK II / IC-705 MK II / IC-7610 MK II native Network CI-V over LAN, or (b) a <code>ser2net</code> / <code>socat</code> bridge on a radio-adjacent box that exposes a USB CI-V port as a TCP listener.</span>
+          <label>Radio Model:
+            <select id="set-civ-tcp-model">
+              <option value="0x94">IC-7300</option>
+              <option value="0xB6" selected>IC-7300 MK II</option>
+              <option value="0xA4">IC-705</option>
+              <option value="0x98">IC-7610</option>
+              <option value="0x88">IC-7100</option>
+              <option value="0x76">IC-7200</option>
+              <option value="0x7A">IC-7600</option>
+              <option value="0x8E">IC-7851</option>
+              <option value="0xA2">IC-9700</option>
+              <option value="0x58">IC-706MKIIG</option>
+            </select>
+          </label>
+          <label>Host / IP:
+            <input type="text" id="set-civ-tcp-host" placeholder="192.168.1.50" value="127.0.0.1">
+          </label>
+          <label>Port:
+            <input type="number" id="set-civ-tcp-port" min="1" max="65535" value="50001">
+          </label>
+          <div style="margin-top:6px;display:flex;align-items:center;gap:8px;">
+            <button type="button" id="civ-tcp-test-btn">Test Connection</button>
+            <span id="civ-tcp-test-result" style="font-size:12px;"></span>
+          </div>
+          <span class="help-text" style="margin-top:6px;display:block;">IC-7300 MK II default port is <code>50001</code>. For <code>ser2net</code>, whatever TCP port you configured in <code>/etc/ser2net.yaml</code>. CW paddle keying works the same as direct USB CI-V — the codec sends the same CW key command (0x1C 0x01) over the TCP transport.</span>
+        </div>
+        <label class="radio-label"><input type="radio" name="radio-type" value="icom-network"> Icom (Network / RS-BA1) <span style="font-size:10px;color:var(--text-tertiary);">— experimental</span></label>
+        <div id="icom-network-config" class="radio-sub hidden">
+          <span class="help-text" style="font-size:12px;">RS-BA1 protocol over UDP. Connect to (a) <code>wfserver</code> (wfview's headless server) running on a Linux/Mac/Pi adjacent to a USB-attached Icom — typical setup for IC-7300 / IC-7100 / FT-710 — or (b) directly to an IP-native Icom (IC-705, IC-9700, IC-7610, IC-7851, IC-R8600). Username/password come from whatever you set in wfserver's <code>--setup</code>, or in the radio's own <strong>Network User</strong> menu.</span>
+          <label>Radio Model:
+            <select id="set-icom-network-model">
+              <option value="0xB6" selected>IC-7300 MK II</option>
+              <option value="0x94">IC-7300</option>
+              <option value="0xA4">IC-705</option>
+              <option value="0x98">IC-7610</option>
+              <option value="0x88">IC-7100</option>
+              <option value="0xA2">IC-9700</option>
+              <option value="0x8E">IC-7851</option>
+              <option value="0x96">IC-R8600</option>
+            </select>
+          </label>
+          <label>Host / IP:
+            <input type="text" id="set-icom-network-host" placeholder="192.168.1.50">
+          </label>
+          <label>Control port:
+            <input type="number" id="set-icom-network-control-port" min="1" max="65535" value="50001">
+          </label>
+          <label>Civ port (optional):
+            <input type="number" id="set-icom-network-civ-port" min="0" max="65535" placeholder="auto">
+          </label>
+          <label>Username:
+            <input type="text" id="set-icom-network-username" autocomplete="off" spellcheck="false">
+          </label>
+          <label>Password:
+            <input type="password" id="set-icom-network-password" autocomplete="off">
+          </label>
+          <span class="help-text" style="margin-top:6px;display:block;">Phase 1: CAT only (frequency, mode, CW text). No audio yet — bridge audio separately if needed (Mumble, virtual cable). For wfserver setup, see <code>WFSERVER.md</code> in the wfview repo.</span>
         </div>
         <label class="radio-label"><input type="radio" name="radio-type" value="hamlib"> Other Rig (Hamlib)</label>
         <div id="hamlib-config" class="radio-sub hidden">
@@ -1130,6 +1313,20 @@
             <input type="number" id="set-rigctld-port" min="1024" max="65535" value="4532" style="width:80px;">
           </label>
           <span class="help-text" style="margin-top:2px;display:block;">Default 4532. Change if another app is using that port.</span>
+          <label style="margin-top:6px;display:block;">PTT Port (optional):
+            <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
+              <select id="set-rig-ptt-port" style="flex:1;"><option value="">-- none (PTT via CAT) --</option></select>
+              <input type="text" id="set-rig-ptt-port-manual" placeholder="or type COM port" style="width:120px;">
+              <select id="set-rig-ptt-type" style="width:70px;" title="Pin used for PTT">
+                <option value="DTR">DTR</option>
+                <option value="RTS">RTS</option>
+              </select>
+            </div>
+          </label>
+          <span class="help-text" style="margin-top:2px;display:block;">For DigiRig / SignaLink / similar interfaces that key PTT via DTR or RTS.<br>
+          <strong>Two-port adapters</strong> (full-size DigiRig): pick the SECOND COM port (the one without CI-V data); usually DTR.<br>
+          <strong>Single-port adapters</strong> (DigiRig Mobile): pick the SAME port as CAT above; pin depends on the model — try DTR first, switch to RTS if PTT doesn't key.<br>
+          Leave blank for rigs that PTT over CAT (most modern Yaesu / Icom).</span>
           <div style="margin-top:6px;display:flex;align-items:center;gap:8px;">
             <button type="button" id="hamlib-test-btn">Test Connection</button>
             <span id="hamlib-test-result" style="font-size:12px;"></span>
@@ -1141,6 +1338,26 @@
           <label>Host: <input type="text" id="set-rigctldnet-host" placeholder="192.168.1.100" value="127.0.0.1"></label>
           <label>Port: <input type="number" id="set-rigctldnet-port" min="1" max="65535" value="4532"></label>
         </div>
+        <details id="rig-external-atu-details" style="margin-top:8px;">
+          <summary style="cursor:pointer;font-size:13px;color:#4fc3f7;">External ATU (optional)</summary>
+          <div style="margin-top:6px;margin-left:4px;">
+            <label>External ATU type:
+              <select id="set-external-atu" style="margin-top:2px;">
+                <option value="">None (use internal tuner)</option>
+                <option value="rf-sense">LDG / MFJ (RF-sense auto-tuner)</option>
+              </select>
+            </label>
+            <div id="external-atu-config" style="margin-top:6px;">
+              <label>Tune carrier power (W):
+                <input type="number" id="set-external-atu-watts" min="5" max="25" value="10" style="width:70px;">
+              </label>
+              <label style="margin-left:8px;">Carrier duration (s):
+                <input type="number" id="set-external-atu-seconds" min="1" max="15" step="0.5" value="4" style="width:60px;">
+              </label>
+              <span class="help-text" style="margin-top:4px;display:block;">Tune button emits a low-power CW carrier so the RF-sensing tuner can match. Rig restores to its previous mode and power afterwards.</span>
+            </div>
+          </div>
+        </details>
         <details id="rig-audio-details" style="margin-top:8px;">
           <summary style="cursor:pointer;font-size:13px;color:#4fc3f7;">ECHOCAT Audio (optional)</summary>
           <div style="margin-top:6px;margin-left:4px;">
@@ -1150,7 +1367,8 @@
             <label style="margin-top:4px;display:block;">Audio Output (phone &rarr; radio TX):
               <select id="rig-remote-audio-output" style="width:100%;margin-top:2px;"><option value="">-- system default --</option></select>
             </label>
-            <span class="help-text" style="margin-top:4px;display:block;">Set per-rig audio devices for ECHOCAT remote operation</span>
+            <span class="help-text" style="margin-top:4px;display:block;">Set per-rig audio devices for ECHOCAT remote operation.<br>
+              <b>Only hearing audio in DIGU / DIGL (USB-Data / LSB-Data)?</b> Your rig is probably routing RX to a separate USB audio stream for DATA modes. Pick the <i>main</i> USB Audio codec (not the "data" variant), and/or change your rig's menu so RX flows to the main USB audio in voice modes too — Yaesu: <code>USB Audio Mode</code> = AUTO, Icom: <code>USB AF Output</code> = AF, Kenwood: <code>Menu 75</code>. See docs/radio-setup-guide.md.</span>
           </div>
         </details>
         <div class="rig-editor-buttons">
@@ -1173,10 +1391,16 @@
         </label>
         <span class="help-text" style="display:block;margin-top:4px;">Go to pota.app/#/user/stats, under Hunted Parks, click "Export CSV"</span>
         <label class="checkbox-label" style="margin-top:4px;"><input type="checkbox" id="set-hide-worked-parks"> Hide already-worked parks</label>
+        <div id="worked-parks-import-row" style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">
+          <button type="button" id="worked-parks-import-btn">Import existing logs…</button>
+          <span id="worked-parks-import-result" class="help-text"></span>
+        </div>
+        <span class="help-text" style="display:block;margin-top:4px;">POTACAT builds the worked-parks list from your QSO log (any QSO with POTA_REF or SIG=POTA + SIG_INFO counts). To pull in history from N3FJP / HRD Logbook / HAMRS / Log4OM / etc., import the ADIF (.adi) or SQLite export here — it goes through the same flow as Settings → Logging → Import Log.</span>
       </div>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-sota"> Enable SOTA</label>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-wwff"> Enable WWFF</label>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-llota"> Enable LLOTA</label>
+      <label class="checkbox-label"><input type="checkbox" id="set-enable-tiles"> Enable Tiles on the Air</label>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-cluster"> Enable DX Cluster</label>
       <div id="cluster-config" class="radio-sub hidden">
         <div id="cluster-node-list"></div>
@@ -1195,6 +1419,25 @@
         <label class="checkbox-label" style="margin-top:6px;"><input type="checkbox" id="set-show-beacons"> Show /B beacon stations</label>
         <label class="checkbox-label" style="margin-top:6px;"><input type="checkbox" id="set-show-dx-bar"> Show DX command bar below spot table</label>
         <label class="checkbox-label" style="margin-top:6px;"><input type="checkbox" id="set-enable-cluster-terminal"> Show DX Cluster Terminal button</label>
+        <div style="margin-top:8px;border-top:1px solid var(--border-dim, #2c2c44);padding-top:6px;">
+          <span style="font-size:12px;font-weight:600;">Spotter origin filter</span>
+          <span class="help-text" style="display:block;font-size:11px;margin-top:2px;">Hide cluster spots reported by stations in regions you don't care about — a spot heard only by AS stations is noise for an EU op. Unknown spotters always pass through.</span>
+          <div id="set-cluster-spotter-continents" style="display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;">
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="AF" checked> AF</label>
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="AS" checked> AS</label>
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="EU" checked> EU</label>
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="NA" checked> NA</label>
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="OC" checked> OC</label>
+            <label class="checkbox-label" style="font-size:12px;"><input type="checkbox" data-spotter-cont="SA" checked> SA</label>
+          </div>
+          <label style="display:block;margin-top:6px;font-size:12px;">Spotter CQ zones (optional):
+            <input type="text" id="set-cluster-spotter-cq-zones" placeholder="e.g. 14,15,33 or 1-10" style="width:180px;font-size:11px;">
+          </label>
+          <label style="display:block;margin-top:4px;font-size:12px;">Spotter ITU zones (optional):
+            <input type="text" id="set-cluster-spotter-itu-zones" placeholder="e.g. 27,28,37-40" style="width:180px;font-size:11px;">
+          </label>
+          <span class="help-text" style="display:block;font-size:11px;margin-top:2px;">Empty zone field = no zone filter. Comma-separated; ranges OK like "1-10".</span>
+        </div>
       </div>
       <label class="checkbox-label"><input type="checkbox" id="set-enable-cwspots"> CW Spots (CW club members)</label>
       <div id="cwspots-config" class="radio-sub hidden">
@@ -1281,18 +1524,39 @@
       <legend>Spot Filters</legend>
       <label>Max Spot Age (minutes):
         <input type="number" id="set-max-age" min="1" max="120" value="5">
-        <span class="help-text">POTA, LLOTA, WWFF, DX</span>
+        <span class="help-text">POTA, LLOTA, WWFF</span>
       </label>
       <label>SOTA Max Spot Age (minutes):
         <input type="number" id="set-sota-max-age" min="5" max="120" value="30">
       </label>
+      <label>DX Cluster Max Spot Age (minutes):
+        <input type="number" id="set-dxc-max-age" min="1" max="120" value="15">
+        <span class="help-text">DX spots aren't re-posted like POTA — longer window helps during pileups</span>
+      </label>
       <label>Refresh Interval (seconds):
         <input type="number" id="set-refresh-interval" min="15" max="300" step="15" value="30">
+      </label>
+      <label>Max Distance (0 = no limit):
+        <input type="number" id="set-max-dist" min="0" max="25000" step="50" value="0">
+        <span class="help-text" id="set-max-dist-unit">miles</span>
       </label>
       <label class="checkbox-label"><input type="checkbox" id="set-hide-out-of-band"> Hide out-of-band spots</label>
       <label class="checkbox-label"><input type="checkbox" id="set-hide-worked"> Hide already-worked stations</label>
       <label>Watchlist (comma-separated, optional band:mode filter):
         <input type="text" id="set-watchlist" placeholder="K3SBP, K4SWL:CW, K0BUF:20m, W1AW:40m:SSB">
+      </label>
+      <label>Re-spot template (POTA):
+        <input type="text" id="set-respot-template" placeholder="{rst} in {QTH} 73s {mycallsign} via POTACAT">
+        <span class="help-text" style="display:block;">Placeholders: <code>{rst}</code>, <code>{QTH}</code>, <code>{mycallsign}</code>, <code>{op_firstname}</code>. Used when re-spotting an activator after logging a contact. Per-QSO edits in the log dialog don't change this default.</span>
+      </label>
+      <label>Re-spot template (WWFF):
+        <input type="text" id="set-wwff-respot-template" placeholder="(blank = use POTA template)">
+      </label>
+      <label>Re-spot template (LLOTA):
+        <input type="text" id="set-llota-respot-template" placeholder="(blank = use POTA template)">
+      </label>
+      <label>Re-spot template (DX cluster):
+        <input type="text" id="set-dx-respot-template" placeholder="Heard in {QTH} 73s {mycallsign} via POTACAT">
       </label>
       <label class="checkbox-label"><input type="checkbox" id="set-notify-popup" checked> Pop-up notification</label>
       <label class="checkbox-label"><input type="checkbox" id="set-notify-sound" checked> Sound notification</label>
@@ -1308,6 +1572,9 @@
       </label>
       <label>CW XIT Offset (Hz):
         <input type="number" id="set-cw-xit" min="-999" max="999" step="1" value="0">
+      </label>
+      <label class="checkbox-label" style="margin-top:4px;" title="When on, CW XIT adds the offset to the VFO itself (legacy behavior — VFO display shifts). When off, POTACAT uses the radio's native TX-only XIT (Flex slice XIT, Yaesu TX CLAR) so the VFO stays on the spot's true frequency.">
+        <input type="checkbox" id="set-cw-xit-shift-vfo"> Shift VFO for CW XIT (legacy)
       </label>
       <label>CW Filter Width (Hz):
         <input type="number" id="set-cw-filter" min="0" max="3000" step="50" value="0">
@@ -1429,7 +1696,7 @@
           <strong style="display:block;margin-bottom:4px;">Import Log</strong>
           <button type="button" id="adif-import-btn">Import Log</button>
           <span id="adif-import-result" class="help-text" style="margin-left:8px;"></span>
-          <span class="help-text" style="display:block;margin-top:4px;">Import QSO history from ADIF (.adi) or Log4OM SQLite (.sqlite) files. They will be added to your POTACAT logfile.</span>
+          <span class="help-text" style="display:block;margin-top:4px;">Import QSOs from N3FJP, HRD Logbook, HAMRS, Log4OM, or any other ADIF (.adi) or SQLite (.sqlite) export. Imported QSOs are merged into your POTACAT log; any park references they carry (POTA_REF or SIG=POTA + SIG_INFO) populate the <strong>worked-parks</strong> filter — that's what drives "Hide worked parks" / "Show NEW parks at top" in the spots table.</span>
         </div>
         <label style="margin-top:10px;">Default TX Power (W):
           <input type="number" id="set-default-power" min="1" max="5000" value="100">
@@ -1445,6 +1712,7 @@
               <option value="hamrs">HamRS</option>
               <option value="hrd">Ham Radio Deluxe</option>
               <option value="log4om">Log4OM 2</option>
+              <option value="logger32">Logger32</option>
               <option value="macloggerdx">MacLoggerDX</option>
               <option value="n3fjp">N3FJP</option>
               <option value="wavelog">Wavelog</option>
@@ -1461,6 +1729,10 @@
             </label>
             <div id="logbook-help" class="help-text" style="margin-top:4px;"></div>
           </div>
+          <div id="logbook-log4om-config" class="hidden" style="margin-top:6px;">
+            <label class="checkbox-label"><input type="checkbox" id="set-log4om-wsjtx-binary"> Use WSJT-X binary protocol (required for QRZ/Clublog propagation)</label>
+            <div class="help-text" style="margin-top:4px;line-height:1.5;">Log4OM treats plain ADIF UDP as a batch import and will not propagate those QSOs to QRZ/Clublog. Enable this to send QSOs in WSJT-X binary format instead — Log4OM will then propagate them like a manually-logged QSO. In Log4OM, change the UDP Inbound entry's Type from "ADIF-MESSAGE" to "WSJT-X" (same port).</div>
+          </div>
           <div id="logbook-wavelog-config" class="hidden" style="margin-top:6px;">
             <label>Wavelog URL:
               <input type="text" id="set-wavelog-url" placeholder="https://log.example.com">
@@ -1472,6 +1744,41 @@
               <input type="number" id="set-wavelog-station-id" min="1" placeholder="1">
             </label>
             <div id="logbook-wavelog-help" class="help-text" style="margin-top:4px;">In Wavelog: go to API Keys and create a key with read-write access. The Station Profile ID is in the URL when editing a station profile (e.g. /stationsetup/edit/1 means ID is 1).</div>
+          </div>
+        </div>
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+          <label class="checkbox-label"><input type="checkbox" id="set-extra-udp"> Also broadcast each QSO to an extra UDP port</label>
+          <span class="help-text" style="margin-left:12px;display:block;">Fires in parallel to the main logbook above. Useful for sending QSOs directly to GridTracker, JTAlert, or other UDP-listening tools without going through Log4OM as a middleman.</span>
+          <div id="extra-udp-config" class="hidden" style="margin-left:12px;margin-top:6px;">
+            <label>Host:
+              <input type="text" id="set-extra-udp-host" placeholder="127.0.0.1" value="127.0.0.1">
+            </label>
+            <label>Port:
+              <input type="number" id="set-extra-udp-port" min="1" max="65535" value="2237">
+            </label>
+            <label>Format:
+              <select id="set-extra-udp-format">
+                <option value="wsjtx">WSJT-X binary (GridTracker, JTAlert, HamRS)</option>
+                <option value="adif">Plain ADIF UDP</option>
+              </select>
+            </label>
+            <div class="help-text" style="margin-top:4px;line-height:1.5;">For GridTracker: enable WSJT-X binary, point at the host/port GridTracker is listening on (default 2237). For older ADIF-only tools: switch the format to Plain ADIF.</div>
+          </div>
+        </div>
+        <div style="margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+          <label class="checkbox-label"><input type="checkbox" id="set-ft8br"> Score FT8 / FT4 QSOs in FT8 Battle Royale</label>
+          <span class="help-text" style="margin-left:12px;display:block;">Fires only on FT8 / FT4 QSOs, in parallel to the main logbook and Extra UDP above. Your normal log isn't affected — the FT8BR Comment is only sent on the contest packet so the rest of your records stay clean.</span>
+          <div id="ft8br-config" class="hidden" style="margin-left:12px;margin-top:6px;">
+            <label>Host:
+              <input type="text" id="set-ft8br-host" placeholder="ft8battleroyale.com" style="width:200px;">
+            </label>
+            <label>Port:
+              <input type="number" id="set-ft8br-port" min="1" max="65535" value="2237">
+            </label>
+            <label style="display:block;margin-top:4px;">Comment (per-session, edit anytime in JTCAT):
+              <input type="text" id="set-ft8br-comment" placeholder="/team Battle Cats" style="width:240px;">
+            </label>
+            <div class="help-text" style="margin-top:4px;line-height:1.5;">FT8BR uses the COMMENT field for in-app commands like <code>/team &lt;name&gt;</code> or <code>/score</code>. Set it once here or update it on the JTCAT panel between QSOs. Empty comment is fine — the QSO still scores, just without a command.</div>
           </div>
         </div>
       </div>
@@ -1510,7 +1817,7 @@
         </label>
         <div style="display:flex;gap:8px;">
           <label style="flex:1;">Frequency (kHz):
-            <input type="number" id="set-net-freq" placeholder="7268" min="1" max="999999" step="1">
+            <input type="number" id="set-net-freq" placeholder="7268" min="1" max="999999" step="0.1">
           </label>
           <label style="width:90px;">Mode:
             <select id="set-net-mode">
@@ -1521,6 +1828,7 @@
               <option value="FT4">FT4</option>
               <option value="FT2">FT2</option>
               <option value="RTTY">RTTY</option>
+              <option value="PSK31">PSK31</option>
             </select>
           </label>
         </div>
@@ -1664,24 +1972,24 @@
     </fieldset>
     <!-- Panadapter Spots -->
     <fieldset class="source-toggles" data-settings-tab="spots">
-      <legend>Panadapter Spots</legend>
+      <legend>Panadapter &amp; Bandscope</legend>
+      <span class="help-text" style="display:block;margin-bottom:6px;">Controls what spots overlay on the SmartSDR panadapter, the Thetis/TCI panadapter, and the Bandscope pop-out. The spot table is unaffected — its sources are configured in the Spots filter dropdown above the table.</span>
       <label class="checkbox-label">
-        <input type="checkbox" id="set-smartsdr-spots"> Push spots to SmartSDR panadapter
+        <input type="checkbox" id="set-panadapter-sync-table" checked> Sync with Spot Table View
       </label>
-      <div id="smartsdr-config" class="radio-sub hidden">
-        <label>Radio IP:
-          <input type="text" id="set-smartsdr-host" placeholder="127.0.0.1" style="width:140px;">
-        </label>
-        <span class="help-text">Connect to FlexRadio on port 4992. Spots shown on the panadapter match your current table/map filters.</span>
-        <label style="margin-top:8px;">Max spot age (minutes):
-          <input type="number" id="set-smartsdr-max-age" min="0" max="120" value="15" style="width:60px;">
-        </label>
-        <span class="help-text" style="display:block;">0 = no limit (show all spots)</span>
-        <label style="margin-top:8px;">Max spots on panadapter:
-          <input type="number" id="set-smartsdr-max-spots" min="0" max="500" value="0" style="width:60px;">
-        </label>
-        <span class="help-text" style="display:block;">Limit total spots pushed. Reduces audio dropouts on Flex 6500. 0 = no limit.</span>
+      <span class="help-text" style="display:block;margin-bottom:6px;">When checked, the panadapter / TCI / bandscope show whatever sources you have visible in the spot table. Uncheck to pick an independent set below — useful for "DX cluster on the panadapter only, POTA on the table only" workflows. Sources enabled below will fetch from the network even if disabled in the Spots filter.</span>
+      <div id="panadapter-sources" class="hidden" style="display:grid;grid-template-columns:repeat(2, minmax(140px, 1fr));gap:4px 12px;margin:6px 0 12px 18px;">
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-pota"> POTA</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-sota"> SOTA</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-wwff"> WWFF</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-llota"> LLOTA</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-cluster"> DX Cluster</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-rbn"> RBN</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-cwspots"> CW Spots</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-pskr"> PSK Reporter</label>
+        <label class="checkbox-label"><input type="checkbox" id="set-panadapter-wsjtx"> WSJT-X overlays</label>
       </div>
+      <span class="help-text" style="display:block;margin-bottom:6px;">FlexRadio panadapter spots are configured per-rig under Settings &rarr; Radio &rarr; your Flex rig.</span>
       <label class="checkbox-label">
         <input type="checkbox" id="set-tci-spots"> Push spots to Thetis/TCI panadapter
       </label>
@@ -1701,21 +2009,24 @@
     </fieldset>
     <!-- 8b. WebSDR (KiwiSDR) -->
     <fieldset class="source-toggles collapsible" data-settings-tab="station">
-      <legend>WebSDR (KiwiSDR)</legend>
-      <span class="help-text">Listen through a remote KiwiSDR receiver while transmitting on your local radio. Useful for local QRM.</span>
-      <div style="display:flex;gap:6px;margin-top:8px;">
+      <legend>WebSDR</legend>
+      <span class="help-text">Listen through a remote receiver (KiwiSDR or WebSDR.org) while transmitting on your local radio. Useful for local QRM. Click <b>Browse</b> to pick from a curated list, or type a host manually. Port 8073 = KiwiSDR, other ports = WebSDR.org.</span>
+      <div style="display:flex;gap:6px;margin-top:8px;align-items:center;">
         <label style="flex:1;">Label: <input type="text" id="set-kiwi-label-1" placeholder="K3FEF" style="width:100%;max-width:80px;"></label>
         <label style="flex:3;">Host: <input type="text" id="set-kiwi-host-1" placeholder="host:port (e.g. k3fef.com:8073)" style="width:100%;max-width:260px;"></label>
+        <button type="button" class="kiwi-browse-btn" data-slot="1" style="white-space:nowrap;">Browse&hellip;</button>
       </div>
-      <div style="display:flex;gap:6px;margin-top:4px;">
+      <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
         <label style="flex:1;">Label: <input type="text" id="set-kiwi-label-2" placeholder="W3LPL" style="width:100%;max-width:80px;"></label>
         <label style="flex:3;">Host: <input type="text" id="set-kiwi-host-2" placeholder="host:port (optional)" style="width:100%;max-width:260px;"></label>
+        <button type="button" class="kiwi-browse-btn" data-slot="2" style="white-space:nowrap;">Browse&hellip;</button>
       </div>
-      <div style="display:flex;gap:6px;margin-top:4px;">
+      <div style="display:flex;gap:6px;margin-top:4px;align-items:center;">
         <label style="flex:1;">Label: <input type="text" id="set-kiwi-label-3" placeholder="VE3" style="width:100%;max-width:80px;"></label>
         <label style="flex:3;">Host: <input type="text" id="set-kiwi-host-3" placeholder="host:port (optional)" style="width:100%;max-width:260px;"></label>
+        <button type="button" class="kiwi-browse-btn" data-slot="3" style="white-space:nowrap;">Browse&hellip;</button>
       </div>
-      <span class="help-text" style="display:block;margin-top:4px;">Find public KiwiSDR stations at <a href="#" onclick="window.api.openExternal('http://rx.linkfanel.net');return false;" style="color:var(--accent-blue);">rx.linkfanel.net</a></span>
+      <span class="help-text" style="display:block;margin-top:4px;">Live directories with current listings: <a href="#" onclick="window.api.openExternal('http://rx.linkfanel.net');return false;" style="color:var(--accent-blue);">KiwiSDR</a> &middot; <a href="#" onclick="window.api.openExternal('http://websdr.org');return false;" style="color:var(--accent-blue);">WebSDR.org</a></span>
     </fieldset>
     <!-- 9. CW Keyer -->
     <fieldset class="source-toggles collapsible" data-settings-tab="station">
@@ -1842,7 +2153,8 @@
         </div>
         <div style="margin-top:4px;">
           <label class="checkbox-label"><input type="checkbox" id="set-ssb-over-data"> SSB-over-DATA (prevent local mic bleed)</label>
-          <span class="help-text" style="margin-left:12px;display:block;">Switches radio to DATA-USB/DATA-LSB during ECHOCAT voice PTT so only the DAX/virtual audio is transmitted, not the local mic. Recommended for remote operation.</span>
+          <span class="help-text" style="margin-left:12px;display:block;">Switches radio to DATA-USB/DATA-LSB during PTT <b>when audio is being sent through the rig's USB CODEC</b> &mdash; i.e. ECHOCAT phone audio bridge active, voice macros playing, or FreeDV running. <b>Naked PTT (mic-in-hand or hardware footswitch) leaves the mode alone</b>, so the rig's own mic still works. Recommended on for remote operation, harmless for everyone else.<br>
+          <b>Yaesu (FT-991/710/DX10/etc.):</b> set the rig menu <code>DATA MODE = Others</code> (or DATA-STD). The default <code>PSK</code> setting makes DIGL/DIGU shift the TX carrier ~1500 Hz below the dial and your transmission will land off-frequency.</span>
         </div>
         <div>
           <label class="checkbox-label" style="margin-top:8px;"><input type="checkbox" id="set-remote-cw-enabled"> Enable Remote CW Keyer</label>
@@ -1860,7 +2172,109 @@
           <span class="help-text" style="margin-left:12px;display:block;">Uses Google's public STUN server to discover your public IP, enabling WebRTC audio across the internet without a VPN. Only needed if you can't use Tailscale or both devices aren't on the same network.</span>
         </div>
         <div id="remote-url-display" style="margin-top:8px;font-family:monospace;font-size:12px;"></div>
+        <!-- Tailscale TLS cert (status only — setup happens
+             transparently as part of the pair-QR flow) -->
+        <div style="margin-top:12px;border-top:1px solid #333;padding-top:10px;">
+          <div>
+            <strong>Secure connection (Tailscale)</strong>
+            <div id="echocat-ts-status" style="font-size:12px;margin-top:4px;color:#aaa;font-family:monospace;">Checking…</div>
+          </div>
+        </div>
+
+        <!-- Mobile-app pairing (Phase 0 of native app) -->
+        <div style="margin-top:12px;border-top:1px solid #333;padding-top:10px;">
+          <!-- Setup checklist for first-time users. Shown until the
+               Tailscale cert is cached; hidden once everything's wired
+               up and pairing is one click. -->
+          <div id="echocat-pair-setup" style="display:none;background:#1c2a3a;border:1px solid #2a4060;border-radius:6px;padding:10px 12px;margin-bottom:10px;font-size:12px;line-height:1.5;">
+            <strong style="display:block;margin-bottom:4px;">Before pairing the iOS app:</strong>
+            <ol style="margin:0;padding-left:20px;">
+              <li>Install <a href="https://tailscale.com/download" target="_blank" style="color:#4fc3f7;">Tailscale</a> on this computer and your phone, sign both in to the same tailnet.</li>
+              <li>Open <a href="https://login.tailscale.com/admin/dns" target="_blank" style="color:#4fc3f7;">login.tailscale.com/admin/dns</a> and turn on <strong>MagicDNS</strong> AND <strong>HTTPS Certificates</strong>. Both are required.</li>
+              <li>Click <em>Open pairing QR</em> below. POTACAT will issue a TLS cert automatically and show the QR.</li>
+            </ol>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+            <div>
+              <strong>Pair Mobile App</strong>
+              <span class="help-text" style="display:block;">Opens a window with a QR code to scan from the POTACAT mobile app.</span>
+            </div>
+            <button type="button" id="echocat-pair-btn" style="padding:4px 12px;">Open pairing QR</button>
+          </div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <div>
+              <strong>Restart audio</strong>
+              <span class="help-text" style="display:block;">Rebuilds the ECHOCAT audio bridge and re-grabs the rig audio device. Fixes the RDP audio-shuffle issue where the phone hears silence after you Remote-Desktop into the shack PC.</span>
+              <span id="echocat-restart-audio-status" class="help-text" style="display:block;color:var(--accent-blue);"></span>
+            </div>
+            <button type="button" id="echocat-restart-audio-btn" style="padding:4px 12px;">Restart audio</button>
+          </div>
+          <span class="help-text" style="display:block;margin-top:10px;">Audio source (DAX vs. SmartSDR Direct) is set per-rig under Settings &rarr; Radio &rarr; your Flex rig.</span>
+          <!-- TX EQ + Compressor (Phase 1). Only applies to the
+               direct audio paths (SmartSDR Direct + K4 network) where
+               we have Web Audio in the chain — the legacy DAX-device
+               path goes straight to a sink element with no place to
+               splice DSP. Off by default. -->
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:10px;">
+            <div style="flex:1;min-width:280px;">
+              <strong>TX EQ + Compression <span style="color:#888;font-weight:normal;font-size:11px;">(SmartSDR Direct &amp; K4 network)</span></strong>
+              <span class="help-text" style="display:block;">Compensates for radios that disable internal EQ + compression in DATA mode (IC-7300 and similar). Applied to mic audio before it reaches the rig.</span>
+            </div>
+            <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+              <input type="checkbox" id="set-tx-eq-enabled">
+              <span>Enable</span>
+            </label>
+          </div>
+          <div id="set-tx-eq-preset-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;padding-left:6px;">
+            <span style="font-size:12px;color:#aaa;">Preset</span>
+            <select id="set-tx-eq-preset" style="padding:4px;min-width:150px;">
+              <option value="ragchew">Ragchew &mdash; flat, light comp</option>
+              <option value="pileup">Pileup &mdash; +6 dB @ 2 kHz, 4:1 comp</option>
+              <option value="dx">DX &mdash; +9 dB @ 2 kHz, 6:1 comp</option>
+              <option value="custom">Custom (configure in VFO popout)</option>
+            </select>
+          </div>
+          <div style="margin-top:10px;">
+            <strong style="font-size:12px;">Paired devices:</strong>
+            <ul id="echocat-paired-list" style="list-style:none;padding:0;margin:6px 0 0;font-size:12px;">
+              <li style="color:#888;">No devices paired yet.</li>
+            </ul>
+          </div>
+        </div>
         <span class="help-text">To use ECHOCAT securely outside your home network, install a VPN such as <a href="https://tailscale.com" target="_blank" style="color:#4fc3f7;">Tailscale</a> (free) on both your shack computer and phone. Audio, tuning, and PTT are all encrypted over the VPN tunnel.</span>
+
+        <!-- Advanced ECHOCAT settings — for users with non-default
+             network or TLS setups. Hidden behind a disclosure so the
+             default panel stays uncluttered. -->
+        <details style="margin-top:12px;border-top:1px solid #333;padding-top:10px;">
+          <summary style="cursor:pointer;font-size:13px;color:#aaa;outline:none;user-select:none;">Advanced ECHOCAT settings</summary>
+          <div style="margin-top:10px;display:flex;flex-direction:column;gap:10px;">
+            <div>
+              <label for="set-echocat-pair-host" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">Pair host override</label>
+              <input type="text" id="set-echocat-pair-host" placeholder="e.g. shack.example.com or 192.168.1.50" style="width:100%;font-family:monospace;font-size:12px;padding:4px 6px;">
+              <span class="help-text" style="display:block;margin-top:3px;">Force a specific hostname or IP into the pairing QR instead of letting POTACAT auto-pick. Leave blank to auto-detect (Tailscale MagicDNS first, then LAN).</span>
+            </div>
+            <div>
+              <label for="set-echocat-tls-cert-path" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">TLS certificate file</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="set-echocat-tls-cert-path" placeholder="leave blank to use Tailscale-issued cert" style="flex:1;font-family:monospace;font-size:12px;padding:4px 6px;min-width:0;">
+                <button type="button" id="echocat-tls-cert-browse" style="padding:4px 10px;font-size:12px;flex-shrink:0;">Browse…</button>
+              </div>
+            </div>
+            <div>
+              <label for="set-echocat-tls-key-path" style="font-size:12px;font-weight:600;display:block;margin-bottom:3px;">TLS private key file</label>
+              <div style="display:flex;gap:6px;">
+                <input type="text" id="set-echocat-tls-key-path" placeholder="(matches the cert above)" style="flex:1;font-family:monospace;font-size:12px;padding:4px 6px;min-width:0;">
+                <button type="button" id="echocat-tls-key-browse" style="padding:4px 10px;font-size:12px;flex-shrink:0;">Browse…</button>
+              </div>
+              <span class="help-text" style="display:block;margin-top:3px;">Use a cert you manage yourself (corporate CA, mkcert, public DNS + Let's Encrypt, reverse proxy chain). When both paths are set and readable, POTACAT skips its self-signed and Tailscale-cert paths and serves these.</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px;">
+              <button type="button" id="echocat-ts-renew-btn" style="padding:4px 12px;">Force-renew Tailscale cert</button>
+              <span id="echocat-ts-renew-status" class="help-text" style="margin:0;"></span>
+            </div>
+          </div>
+        </details>
         <!-- Remote Launcher -->
         <div style="margin-top:12px;border-top:1px solid #333;padding-top:10px;">
           <label class="checkbox-label"><input type="checkbox" id="set-enable-launcher"> Remote Launcher (start POTACAT from your phone)</label>
@@ -1910,6 +2324,38 @@
         </div>
       </div>
     </fieldset>
+    <!-- POTA.app Sync — Cloud-subscriber feature; keeps the Parks Worked
+         list in sync with pota.app so new-park badges stay accurate. -->
+    <fieldset class="source-toggles" data-settings-tab="cloud">
+      <legend>POTA.app Profile</legend>
+      <p style="font-size:12px;color:var(--text-secondary);margin-bottom:8px;">
+        Sign in to display your pota.app activator and hunter stats. POTACAT tracks worked parks from your local QSO log &mdash; no password is stored.
+      </p>
+      <p style="font-size:11px;color:var(--text-tertiary);margin:0 0 8px 0;line-height:1.5;">
+        POTA.app's current API isn't published for third-party apps, so deeper sync (parks-worked download, log upload) isn't possible yet &mdash; the POTA team is shipping a public API in <strong>POTA v3</strong>. To upload an activation today, use <strong>Activator &rarr; Past Activations &rarr; Upload to POTA.app</strong>.
+      </p>
+      <div id="pota-sync-disconnected">
+        <button type="button" id="pota-sync-connect" class="btn btn-primary">Connect POTA.app</button>
+        <p id="pota-sync-gate-msg" class="help-text hidden" style="margin-top:4px;color:var(--text-tertiary);"></p>
+      </div>
+      <div id="pota-sync-connected" class="hidden">
+        <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
+          <span>Signed in as <strong id="pota-sync-user">&mdash;</strong></span>
+          <button type="button" id="pota-sync-disconnect" class="btn btn-sm">Disconnect</button>
+        </div>
+        <div id="pota-sync-profile" style="font-size:12px;color:var(--text-secondary);margin-top:4px;line-height:1.7;">
+          <div>Hunter: <strong id="pota-sync-hunter-parks">&mdash;</strong> parks &middot; <strong id="pota-sync-hunter-qsos">&mdash;</strong> QSOs</div>
+          <div>Activator: <strong id="pota-sync-act-parks">&mdash;</strong> parks &middot; <strong id="pota-sync-act-qsos">&mdash;</strong> QSOs &middot; <strong id="pota-sync-act-runs">&mdash;</strong> activations</div>
+          <div><strong id="pota-sync-awards">&mdash;</strong> awards &middot; <strong id="pota-sync-endorsements">&mdash;</strong> endorsements</div>
+        </div>
+        <div style="margin-top:6px;display:flex;align-items:center;gap:8px;font-size:11px;color:var(--text-secondary);">
+          <button type="button" id="pota-sync-now" class="btn btn-sm">Refresh</button>
+          <span>Last refresh: <strong id="pota-sync-last">never</strong></span>
+        </div>
+        <p id="pota-sync-error" class="hidden" style="color:var(--accent-gold);font-size:11px;margin-top:4px;"></p>
+      </div>
+    </fieldset>
+
     <!-- Cloud Sync Tab -->
     <fieldset class="source-toggles" data-settings-tab="cloud">
       <legend>POTACAT Cloud</legend>
@@ -2111,6 +2557,22 @@
     <div class="pi-overlay-text">ACCESS: AUTHORIZED</div>
   </div>
 
+  <!-- WebSDR station picker — at top level (not nested inside settings-dialog)
+       so showModal() can open it on top of the settings dialog. Populated
+       dynamically by initKiwiPicker() in renderer/app.js. -->
+  <dialog id="kiwi-picker-dialog" style="max-width:680px;width:90%;padding:0;border:1px solid var(--border);background:var(--bg-primary);color:var(--text-primary);">
+    <div style="padding:14px 18px;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:baseline;">
+      <h3 style="margin:0;font-size:15px;">Choose an SDR Station <span id="kiwi-picker-slot-label" style="font-size:11px;font-weight:normal;color:var(--text-muted);"></span></h3>
+      <button type="button" id="kiwi-picker-close" style="background:none;border:none;color:var(--text-muted);font-size:18px;cursor:pointer;padding:0 4px;">&times;</button>
+    </div>
+    <div style="padding:10px 18px;border-bottom:1px solid var(--border);display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <label style="font-size:12px;">Region: <select id="kiwi-picker-region" style="font-size:12px;"><option value="">All</option><option>USA</option><option>Europe</option><option>Asia/Pacific</option></select></label>
+      <label style="font-size:12px;">Coverage: <select id="kiwi-picker-coverage" style="font-size:12px;"><option value="">All</option><option value="HF">HF</option><option value="VHF">VHF/UHF</option></select></label>
+      <input type="search" id="kiwi-picker-search" placeholder="Filter by name or location…" style="flex:1;min-width:160px;font-size:12px;padding:3px 6px;">
+    </div>
+    <div id="kiwi-picker-list" style="max-height:60vh;overflow-y:auto;padding:6px 18px 14px;"></div>
+  </dialog>
+
   <!-- Log QSO dialog -->
   <dialog id="log-dialog">
     <div class="log-dialog-header">
@@ -2132,11 +2594,31 @@
       <button type="button" class="log-type-chip" data-type="wwff">WWFF</button>
       <button type="button" class="log-type-chip" data-type="llota">LLOTA</button>
     </div>
-    <div id="log-ref-input-section" class="hidden" style="margin:2px 0 4px;">
-      <label style="display:block;">Reference:
-        <input type="text" id="log-ref-input" placeholder="e.g. US-1234 or US-1234, US-5678" style="text-transform:uppercase;" spellcheck="false" autocomplete="off">
-      </label>
-      <div id="log-ref-name" style="font-size:12px;color:var(--accent-green);margin-top:2px;min-height:16px;white-space:pre-line;"></div>
+    <div id="log-multi-ref-section" class="hidden" style="margin:2px 0 4px;display:flex;flex-direction:column;gap:4px;">
+      <div class="log-ref-row" data-type="pota" style="display:none;">
+        <label style="display:block;">POTA Refs <span style="color:#888;font-weight:normal;font-size:11px;">(comma-separated for n-fer)</span>:
+          <input type="text" id="log-ref-pota" placeholder="e.g. US-1234 or US-1234, US-5678" style="text-transform:uppercase;" spellcheck="false" autocomplete="off">
+        </label>
+        <div id="log-ref-name-pota" style="font-size:12px;color:var(--accent-green);margin-top:2px;min-height:16px;white-space:pre-line;"></div>
+      </div>
+      <div class="log-ref-row" data-type="sota" style="display:none;">
+        <label style="display:block;">SOTA Refs:
+          <input type="text" id="log-ref-sota" placeholder="e.g. W6/CT-001" style="text-transform:uppercase;" spellcheck="false" autocomplete="off">
+        </label>
+        <div id="log-ref-name-sota" style="font-size:12px;color:var(--accent-green);margin-top:2px;min-height:16px;white-space:pre-line;"></div>
+      </div>
+      <div class="log-ref-row" data-type="wwff" style="display:none;">
+        <label style="display:block;">WWFF Refs <span style="color:#888;font-weight:normal;font-size:11px;">(comma-separated for n-fer)</span>:
+          <input type="text" id="log-ref-wwff" placeholder="e.g. KFF-1234" style="text-transform:uppercase;" spellcheck="false" autocomplete="off">
+        </label>
+        <div id="log-ref-name-wwff" style="font-size:12px;color:var(--accent-green);margin-top:2px;min-height:16px;white-space:pre-line;"></div>
+      </div>
+      <div class="log-ref-row" data-type="llota" style="display:none;">
+        <label style="display:block;">LLOTA Refs:
+          <input type="text" id="log-ref-llota" placeholder="e.g. US-0001" style="text-transform:uppercase;" spellcheck="false" autocomplete="off">
+        </label>
+        <div id="log-ref-name-llota" style="font-size:12px;color:var(--accent-green);margin-top:2px;min-height:16px;white-space:pre-line;"></div>
+      </div>
     </div>
     <div style="display:flex;gap:8px;">
       <label style="flex:1;">Frequency (kHz):
@@ -2151,6 +2633,7 @@
           <option value="FT2">FT2</option>
           <option value="FM">FM</option>
           <option value="RTTY">RTTY</option>
+          <option value="PSK31">PSK31</option>
           <option value="USB">USB</option>
           <option value="LSB">LSB</option>
           <option value="AM">AM</option>
@@ -2217,7 +2700,7 @@
   <dialog id="respot-dialog">
     <div class="log-dialog-header">
       <h3>Quick Re-spot</h3>
-      <button type="button" id="respot-dialog-close" class="log-dialog-x" title="Close" onclick="document.getElementById('respot-dialog').close()">&times;</button>
+      <button type="button" id="respot-dialog-close" class="log-dialog-x" title="Close">&times;</button>
     </div>
     <div class="respot-info">
       <div class="respot-row"><span class="respot-label">Callsign</span><span id="respot-callsign" class="respot-value"></span></div>
@@ -2252,7 +2735,6 @@
         <tr><td><kbd>Enter</kbd></td><td>Tune to selected spot</td></tr>
         <tr><td><kbd>&larr;&rarr;</kbd></td><td>Nudge frequency &plusmn;1 kHz</td></tr>
         <tr><td><kbd>Space</kbd></td><td>Start / stop scan</td></tr>
-        <tr><td><kbd>S</kbd></td><td>Toggle split mode</td></tr>
         <tr><td><kbd>Ctrl+L</kbd></td><td>Quick Log (unspotted QSO)</td></tr>
         <tr><td><kbd>Ctrl+M</kbd></td><td>Multi-park dialog (activator)</td></tr>
         <tr><td><kbd>Alt+R</kbd></td><td>Reload last entry (activator)</td></tr>
@@ -2321,9 +2803,15 @@
     </div>
 
     <div class="welcome-section-label">Station</div>
-    <label class="welcome-field">Callsign: <input type="text" id="welcome-callsign" maxlength="10" placeholder="WB6ACU" style="text-transform:uppercase;"></label>
-    <label class="welcome-field">QTH Grid Square: <input type="text" id="welcome-grid" maxlength="6" placeholder="FN20jb"></label>
-    <span class="help-text" style="margin-top:-4px;margin-bottom:8px;display:block;">Used for distance calculation, DX Cluster login, and QSO logging</span>
+    <div style="display:flex;gap:8px;align-items:flex-end;">
+      <label class="welcome-field" style="margin-bottom:0;">Callsign:
+        <input type="text" id="welcome-callsign" maxlength="10" placeholder="WB6ACU" style="text-transform:uppercase;width:140px;">
+      </label>
+      <label class="welcome-field" style="margin-bottom:0;">QTH Grid Square:
+        <input type="text" id="welcome-grid" maxlength="6" placeholder="FN20jb" style="width:110px;">
+      </label>
+    </div>
+    <span class="help-text" style="margin-top:4px;margin-bottom:8px;display:block;">Used for distance calculation, DX Cluster login, and QSO logging</span>
     <div style="display:flex;gap:8px;">
       <label class="welcome-field" style="flex:1;">Distance Unit:
         <select id="welcome-dist-unit">
@@ -2350,6 +2838,24 @@
     <label class="checkbox-label" style="margin-top:4px;margin-bottom:8px;">
       <input type="checkbox" id="welcome-hide-oob"> Hide out-of-privilege spots
     </label>
+
+    <div class="welcome-section-label">FT8 Battle Royale</div>
+    <label class="checkbox-label" style="margin-bottom:4px;">
+      <input type="checkbox" id="welcome-enable-ft8br" checked>
+      Send my FT8/FT4/FT2 QSOs to FT8 Battle Royale
+    </label>
+    <span class="help-text" style="display:block;margin-left:22px;margin-bottom:8px;">FT8 Battle Royale is a worldwide FT8/FT4 contest scored from the QSOs you log — POTACAT forwards each digital QSO to it in parallel with your normal logbook, so nothing else changes.</span>
+
+    <div class="welcome-section-label">Receive SSTV</div>
+    <label class="checkbox-label" style="margin-bottom:4px;">
+      <input type="checkbox" id="welcome-enable-auto-sstv" checked>
+      Automatically switch to the 40m &amp; 20m SSTV calling frequencies and receive and decode images when the radio is idle
+    </label>
+    <div style="margin-left:22px;margin-bottom:8px;display:flex;align-items:center;gap:6px;font-size:13px;">
+      <span>Switch after</span>
+      <input type="number" id="welcome-auto-sstv-min" min="5" max="600" value="90" style="width:60px;">
+      <span>minutes of no CAT activity</span>
+    </div>
 
     <div class="welcome-section-label">QRZ Lookup (optional)</div>
     <span class="help-text" style="display:block;margin-bottom:6px;">Shows operator name, location, and callsign details on spots. Requires a QRZ account.</span>
@@ -2424,9 +2930,11 @@
               <option value="0xA4">IC-705</option>
               <option value="0x98">IC-7610</option>
               <option value="0x88">IC-7100</option>
+              <option value="0x76">IC-7200</option>
               <option value="0x7A">IC-7600</option>
               <option value="0x8E">IC-7851</option>
               <option value="0xA2">IC-9700</option>
+              <option value="0x58">IC-706MKIIG</option>
             </select>
           </label>
           <label>Serial Port:
@@ -2497,5 +3005,6 @@
   <script src="../node_modules/leaflet/dist/leaflet.js"></script>
   <script src="app.js"></script>
   <script src="cloud-ui.js"></script>
+  <script src="pota-sync-ui.js"></script>
 </body>
 </html>

@@ -21,6 +21,7 @@
   --source-sota: #f0a500;
   --source-wwff: #26a69a;
   --source-llota: #42a5f5;
+  --source-tiles: #ab47bc;
   --source-dxc: #e040fb;
   --source-rbn: #00bcd4;
   --source-pskr: #ff6b6b;
@@ -36,6 +37,22 @@
   --scrollbar-thumb: #0f3460;
   --scrollbar-track: #0a0a1a;
   --map-tile-filter: brightness(0.6) invert(1) contrast(3) hue-rotate(200deg) saturate(0.3) brightness(0.7);
+  /* Conditions view severity palette — readable on dark bg. The light
+     theme block below overrides with darker, higher-contrast equivalents
+     so the same .good/.warn/.bad classes work on both backgrounds. */
+  --cond-good: var(--accent-green);
+  --cond-warn: #ffe933;
+  --cond-bad:  var(--accent-red);
+  --cond-good-bg: rgba(78,204,163,0.18);
+  --cond-warn-bg: rgba(255,233,51,0.18);
+  --cond-bad-bg:  rgba(233,69,96,0.18);
+  --cond-good-border: var(--accent-green);
+  --cond-warn-border: #ffe933;
+  --cond-bad-border:  var(--accent-red);
+  --cond-warn-shadow: 0 0 1px rgba(0,0,0,0.4);
+  /* Filled shapes (Kp bars, etc.) can use a punchier hue than text-warn,
+     since large fills aren't constrained by character-edge legibility. */
+  --cond-warn-fill: #ffe933;
 }
 
 [data-theme="light"] {
@@ -67,6 +84,22 @@
   --scrollbar-thumb: #c0c4cc;
   --scrollbar-track: #e8eaed;
   --map-tile-filter: none;
+  /* Conditions view: darker hues for legible text on light backgrounds.
+     The bright lemon warn is essentially invisible on #fff — switching
+     to a dark amber that hits ~6:1 contrast on the light card surface. */
+  --cond-good: #1b5e3f;
+  --cond-warn: #a36a00;
+  --cond-bad:  #b71c1c;
+  --cond-good-bg: rgba(46,125,90,0.14);
+  --cond-warn-bg: rgba(180,120,0,0.16);
+  --cond-bad-bg:  rgba(211,47,47,0.13);
+  --cond-good-border: #2e7d5a;
+  --cond-warn-border: #c98a00;
+  --cond-bad-border:  #d32f2f;
+  --cond-warn-shadow: none;
+  /* Bars/fills get a punchier yellow than text-warn — amber is readable
+     for characters but reads "boring brown" as a big rectangle. */
+  --cond-warn-fill: #f5c518;
 }
 
 /* WCAG AA — dark theme overrides */
@@ -309,10 +342,56 @@ header {
   background: var(--bg-secondary);
   border: 1px solid var(--border-secondary);
   border-radius: 4px;
-  padding: 6px 0;
+  padding: 4px 0;
   margin-top: 2px;
-  min-width: 180px;
+  min-width: 160px;
   box-shadow: 0 4px 12px var(--shadow-heavy);
+}
+
+/* Top-level category row inside the Spots dropdown. Hovering the row reveals
+   its flyout submenu to the right (.spots-submenu). */
+.spots-category {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 6px 12px;
+  font-size: 13px;
+  color: var(--text-primary);
+  cursor: default;
+  white-space: nowrap;
+  user-select: none;
+}
+.spots-category:hover {
+  background: var(--bg-hover);
+}
+.spots-category-label { flex: 1; }
+.spots-category-arrow {
+  color: var(--text-tertiary);
+  font-size: 10px;
+  margin-left: 12px;
+}
+.spots-category:hover .spots-category-arrow {
+  color: var(--text-primary);
+}
+.spots-submenu {
+  display: none;
+  position: absolute;
+  left: 100%;   /* flush with the parent panel's right edge — no hover gap */
+  top: -5px;    /* align with parent panel's top padding */
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-secondary);
+  border-radius: 4px;
+  padding: 6px 0;
+  min-width: 180px;
+  max-height: 70vh;
+  overflow-y: auto;
+  box-shadow: 0 4px 12px var(--shadow-heavy);
+  z-index: 10001;
+}
+.spots-category:hover > .spots-submenu,
+.spots-category:focus-within > .spots-submenu {
+  display: block;
 }
 
 .multi-dropdown.open .spots-dropdown-panel,
@@ -339,9 +418,18 @@ header {
   border: 1px solid var(--border-primary);
   border-radius: 0 0 6px 6px;
   padding: 10px 14px;
-  min-width: 260px;
+  /* Fixed width — anchored on the right of the Settings button. Without this
+     the panel grew to accommodate long audio-device names and pushed its
+     left edge off the screen on narrower windows (and on Linux/Windows when
+     enumerated USB audio devices have verbose names). The 280px floor was
+     chosen as the smallest value that fits ECHOCAT URL + Token + audio
+     dropdowns without truncation on a typical layout. */
+  width: 280px;
+  max-width: calc(100vw - 16px);
+  box-sizing: border-box;
   max-height: calc(100vh - 60px);
   overflow-y: auto;
+  overflow-x: hidden;
   z-index: 1000;
   box-shadow: 0 4px 12px var(--shadow-heavy);
 }
@@ -439,8 +527,13 @@ header {
   text-align: center;
 }
 .echo-cat-audio-select {
-  flex: 1;
-  min-width: 0;
+  /* `width: 0` (instead of `min-width: 0`) is the reliable way to make a
+     <select> shrink below its intrinsic-content width inside a flex row.
+     Chromium ignores `min-width: 0` for native form controls, so without
+     this an audio-device name like "Microphone (Realtek High Definition
+     Audio Device 12345)" would push the entire Settings panel wider. */
+  flex: 1 1 0;
+  width: 0;
   background: var(--bg-primary);
   color: var(--text-primary);
   border: 1px solid var(--border-primary);
@@ -450,6 +543,7 @@ header {
   height: 22px;
   -webkit-appearance: none;
   appearance: none;
+  text-overflow: ellipsis;
 }
 .echo-cat-audio-select:focus { border-color: var(--accent-green); outline: none; }
 .echo-cat-token-row {
@@ -632,6 +726,7 @@ button:hover {
 .meter-box.hidden { display: none; }
 .meter-row { display: flex; align-items: center; gap: 6px; margin: 2px 0; }
 .meter-label { color: #888; font-weight: 600; min-width: 28px; text-align: right; }
+.meter-tx-hint { color: #555; font-weight: 400; font-size: 9px; margin-left: 2px; vertical-align: middle; }
 .meter-val { color: #ccc; min-width: 42px; text-align: right; font-weight: 700; }
 
 /* Floating CW Macro box — draggable */
@@ -1237,6 +1332,31 @@ a.park-link:hover {
   border-color: var(--accent-red);
 }
 
+.hide-cell {
+  text-align: center;
+}
+
+.hide-btn {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 3px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-secondary);
+  cursor: pointer;
+}
+
+.hide-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.hide-btn.hidden-on {
+  background: var(--tint-red);
+  color: var(--accent-red);
+  border-color: var(--accent-red);
+}
+
 th.no-sort {
   cursor: default;
 }
@@ -1628,6 +1748,13 @@ dialog {
   overflow-y: auto;
   overflow-x: hidden;
   min-height: 100px;
+  /* Reserve scrollbar gutter so async content (audio device enumeration,
+     opening the rig editor, etc.) can't trigger a "scrollbar appears ->
+     content shifts a few px" reflow. On tiling Wayland compositors like
+     Hyprland that reflow can animate the whole window left/right by ~12px
+     and looks like the window is sliding off-screen. Reported by Phil on
+     Arch / Hyprland 2026-04. */
+  scrollbar-gutter: stable;
 }
 
 /* Tab-based visibility: hide fieldsets not on the active tab */
@@ -1795,8 +1922,15 @@ dialog input, dialog select {
 .source-badge-rbn  { background: var(--source-rbn); color: #000; }
 .source-badge-wwff { background: var(--source-wwff); color: #000; }
 .source-badge-llota { background: var(--source-llota); color: #000; }
+.source-badge-tiles { background: var(--source-tiles); color: #fff; }
 .source-badge-pskr { background: var(--source-pskr); color: #000; }
 .source-badge-net  { background: var(--source-net); color: #000; }
+.source-badge-cwspots { background: #ffd740; color: #000; }
+/* When the same call+freq is reported by multiple sources, the primary
+   (highest-priority) badge keeps its full size and any follow-on badges
+   render smaller next to it so the row clearly shows it was multi-source. */
+.source-badge + .source-badge { margin-left: 3px; }
+.source-badge-secondary { font-size: 9px; padding: 1px 3px; opacity: 0.85; }
 
 /* When row tinting is disabled, remove backgrounds but keep left borders */
 .no-source-tint .spot-pota,
@@ -1847,6 +1981,101 @@ dialog input, dialog select {
   color: #1a1a2e;
   vertical-align: middle;
   cursor: default;
+}
+
+/* Spot history ⓘ icon — appears on POTA/WWFF/DXC/RBN rows; click opens popover */
+.spot-history-btn {
+  display: inline-block;
+  margin-left: 6px;
+  font-size: 13px;
+  color: var(--text-tertiary, #888);
+  cursor: pointer;
+  vertical-align: middle;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.spot-history-btn:hover { color: var(--accent-blue, #4fc3f7); }
+
+.spot-history-popover {
+  position: fixed;
+  z-index: 10010;
+  min-width: 320px;
+  max-width: 380px;
+  max-height: 280px;
+  /* --bg-card and --bg aren't defined in either theme — they were always
+     falling back to the hardcoded dark color, leaving the popover unreadable
+     in light mode (N7FQT, 2026-05-03). Use --bg-secondary / --bg-primary
+     which ARE themed so this swaps cleanly. */
+  background: var(--bg-secondary, #16213e);
+  color: var(--text-primary, #fff);
+  border: 1px solid var(--border-primary, #2a3856);
+  border-radius: 8px;
+  box-shadow: 0 8px 32px var(--shadow-heavy, rgba(0, 0, 0, 0.5));
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  font-size: 12px;
+}
+.spot-history-popover .sh-header {
+  font-size: 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border-secondary, #2a3856);
+  margin-bottom: 6px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.spot-history-popover .sh-header strong { color: var(--accent-blue, #4fc3f7); }
+.spot-history-popover .sh-ref { color: var(--accent-green, #4ecca3); }
+.spot-history-popover .sh-source {
+  margin-left: auto;
+  font-size: 9px;
+  font-weight: 700;
+  background: var(--bg-primary, #0f1729);
+  padding: 1px 5px;
+  border-radius: 3px;
+  color: var(--text-secondary, #ccc);
+}
+.spot-history-popover .sh-body {
+  overflow-y: auto;
+  flex: 1;
+  min-height: 40px;
+}
+.spot-history-popover .sh-summary {
+  font-size: 11px;
+  padding: 4px 0 6px;
+  color: var(--text-secondary, #ccc);
+  border-bottom: 1px dashed rgba(128, 128, 128, 0.2);
+  margin-bottom: 4px;
+}
+.spot-history-popover .sh-loading,
+.spot-history-popover .sh-empty {
+  text-align: center;
+  padding: 16px 0;
+  color: var(--text-secondary, #aaa);
+  font-size: 12px;
+}
+.spot-history-popover .sh-row {
+  padding: 4px 0;
+  border-bottom: 1px dashed rgba(128, 128, 128, 0.15);
+}
+.spot-history-popover .sh-row:last-child { border-bottom: none; }
+.spot-history-popover .sh-row-line1 {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary, #aaa);
+  align-items: baseline;
+}
+.spot-history-popover .sh-time { min-width: 70px; }
+.spot-history-popover .sh-spotter { color: var(--accent-blue, #4fc3f7); font-weight: 600; min-width: 70px; }
+.spot-history-popover .sh-fm { margin-left: auto; font-family: monospace; color: var(--text-tertiary, #888); }
+.spot-history-popover .sh-comments {
+  font-size: 12px;
+  margin-top: 2px;
+  color: var(--text-primary, #fff);
+  white-space: normal;
+  word-break: break-word;
 }
 
 [data-col="comments"] {
@@ -1924,6 +2153,13 @@ dialog input, dialog select {
   border-radius: 4px;
   padding: 8px 12px;
   margin-bottom: 12px;
+  /* Same <fieldset> min-content quirk as .radio-config — long unbreakable
+     content inside would otherwise refuse to shrink past its intrinsic
+     width and push the fieldset past the 460px dialog. */
+  min-inline-size: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .source-toggles legend {
@@ -2047,6 +2283,16 @@ dialog input, dialog select {
   border-radius: 4px;
   padding: 8px 12px;
   margin-bottom: 12px;
+  /* <fieldset> defaults to min-inline-size: min-content, which makes the
+     element refuse to shrink below the widest unbreakable string inside —
+     a long /dev/serial/by-id/... path would push the fieldset wider than
+     the dialog and carry the absolutely-positioned rig-item × buttons off
+     the screen. Force 0 min-width so the text-overflow: ellipsis on the
+     rig-item-desc can actually engage. Reported by KM4CFT 2026-04-23. */
+  min-inline-size: 0;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 .radio-config legend {
@@ -2087,6 +2333,23 @@ dialog input, dialog select {
   width: 100%;
 }
 
+/* Flex Direct: connection status line + Advanced disclosure in the rig editor */
+.flex-status {
+  margin: 6px 0 4px;
+  font-size: 12px;
+  color: #8a8a9a;
+}
+.flex-status.connected { color: #4ecca3; }
+
+#flex-config summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: #8a8a9a;
+  user-select: none;
+  margin-top: 4px;
+}
+#flex-config summary:hover { color: #e0e0e0; }
+
 
 /* My Rigs list */
 #my-rigs-list {
@@ -2098,7 +2361,10 @@ dialog input, dialog select {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  /* Right padding reserves a fixed lane for .rig-item-actions (Edit + ×).
+     Buttons are absolutely positioned so they can never be pushed off-screen
+     by long names/paths. Adjust together with .rig-item-actions { right }. */
+  padding: 6px 78px 6px 10px;
   margin-bottom: 4px;
   border-radius: 4px;
   background: var(--bg-panel);
@@ -2106,6 +2372,18 @@ dialog input, dialog select {
   cursor: pointer;
   max-width: 100%;
   overflow: hidden;
+  position: relative;
+  min-width: 0;
+}
+
+.rig-item-actions {
+  position: absolute;
+  right: 6px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  gap: 2px;
+  align-items: center;
 }
 
 .rig-item:hover {
@@ -5046,6 +5324,21 @@ body.activator-rbn-on #rbn-view {
   padding: 2px 8px;
 }
 .dir-add-btn:hover { background: rgba(79, 195, 247, 0.15); }
+.dir-remove-btn {
+  background: none;
+  border: 1px solid #4ecca3;
+  border-radius: 3px;
+  color: #4ecca3;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+.dir-remove-btn:hover {
+  border-color: #e94560;
+  color: #e94560;
+  background: rgba(233, 69, 96, 0.12);
+}
 .dir-added-label {
   font-size: 10px;
   color: var(--text-tertiary);
@@ -5193,6 +5486,20 @@ body.activator-rbn-on #rbn-view {
 
 .directory-view-table tbody tr.dirv-upcoming:hover {
   background: rgba(240, 165, 0, 0.18);
+}
+
+/* Currently tuned net — bold white frame around the row so it stands out
+   from merely on-air/upcoming rows. Applied via inset shadows on each <td>
+   because <tr> can't carry its own outline reliably across browsers. */
+.directory-view-table tbody tr.dirv-tuned td {
+  background: rgba(79, 195, 247, 0.25) !important;
+  box-shadow: inset 0 2px 0 #fff, inset 0 -2px 0 #fff;
+}
+.directory-view-table tbody tr.dirv-tuned td:first-child {
+  box-shadow: inset 4px 0 0 #fff, inset 0 2px 0 #fff, inset 0 -2px 0 #fff;
+}
+.directory-view-table tbody tr.dirv-tuned td:last-child {
+  box-shadow: inset -4px 0 0 #fff, inset 0 2px 0 #fff, inset 0 -2px 0 #fff;
 }
 
 /* Light mode: stronger contrast for highlighted rows */
@@ -5651,6 +5958,9 @@ body.activator-rbn-on #rbn-view {
   border-radius: 3px;
 }
 .jtcat-tx-label span { color: var(--text-dim); font-size: 10px; }
+/* Auto-calibrating soundcard latency: muted text + dotted underline so the
+   user can see the value is being tracked rather than pinned by them. */
+.jtcat-tx-label input.jtcat-auto { color: var(--text-dim); font-style: italic; }
 
 .jtcat-btn {
   background: var(--bg-tertiary);
@@ -5668,6 +5978,10 @@ body.activator-rbn-on #rbn-view {
 
 .jtcat-halt-btn { color: var(--accent-red); border-color: var(--accent-red); }
 .jtcat-halt-btn:hover { background: var(--accent-red); color: #fff; }
+
+.jtcat-tune-btn { color: var(--accent-orange, #f0a500); border-color: var(--accent-orange, #f0a500); }
+.jtcat-tune-btn:hover { background: var(--accent-orange, #f0a500); color: #000; }
+.jtcat-tune-btn.active { background: var(--accent-red); color: #fff; border-color: var(--accent-red); animation: jtcat-tx-pulse 1s ease-in-out infinite; font-variant-numeric: tabular-nums; }
 
 .jtcat-tx-message {
   display: flex;
@@ -5769,13 +6083,29 @@ body.activator-rbn-on #rbn-view {
 .banner-logger {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
+  gap: calc(6px * var(--bl-scale, 1));
+  padding: calc(4px * var(--bl-scale, 1)) 8px;
   background: var(--bg-panel);
   border-top: 2px solid var(--accent-green);
   flex-shrink: 0;
+  position: relative;
 }
 .banner-logger.hidden { display: none; }
+
+/* Drag-to-resize strip on the top edge — W9TEF wanted a way to make the
+   banner physically larger. Drag up = bigger, drag down = smaller; the
+   --bl-scale CSS var drives every banner element's font/padding. */
+.bl-resize-handle {
+  position: absolute;
+  top: -2px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  cursor: row-resize;
+  z-index: 5;
+}
+.bl-resize-handle:hover { background: rgba(78, 204, 163, 0.35); }
+.bl-resize-handle.dragging { background: rgba(78, 204, 163, 0.55); }
 
 /* Push overlays above the banner logger when it's visible */
 main.banner-logger-active #parks-stats-overlay,
@@ -5783,9 +6113,9 @@ main.banner-logger-active #event-progress-overlay {
   bottom: 48px;
 }
 .bl-field {
-  font-size: 12px;
+  font-size: calc(12px * var(--bl-scale, 1));
   font-family: monospace;
-  padding: 3px 5px;
+  padding: calc(3px * var(--bl-scale, 1)) calc(5px * var(--bl-scale, 1));
   background: var(--bg-input);
   color: var(--text-primary);
   border: 1px solid var(--border-primary);
@@ -5793,23 +6123,40 @@ main.banner-logger-active #event-progress-overlay {
   outline: none;
 }
 .bl-field:focus { border-color: var(--accent-green); }
-.bl-type { width: 72px; font-size: 11px; padding: 3px 2px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-primary); border-radius: 3px; }
-.bl-ref { width: 80px; text-transform: uppercase; }
+.bl-type { width: calc(72px * var(--bl-scale, 1)); font-size: calc(11px * var(--bl-scale, 1)); padding: calc(3px * var(--bl-scale, 1)) 2px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-primary); border-radius: 3px; }
+.bl-ref { width: calc(80px * var(--bl-scale, 1)); text-transform: uppercase; }
 .bl-ref.hidden { display: none; }
-.bl-callsign { width: 100px; text-transform: uppercase; }
-.bl-name { width: 100px; color: var(--text-secondary); background: transparent; border-color: transparent; cursor: default; }
-.bl-freq { width: 80px; }
+.bl-callsign { width: calc(100px * var(--bl-scale, 1)); text-transform: uppercase; }
+.bl-name { width: calc(200px * var(--bl-scale, 1)); color: var(--text-secondary); background: transparent; border-color: transparent; cursor: default; }
+.bl-freq { width: calc(80px * var(--bl-scale, 1)); }
 .bl-notes { flex: 1; min-width: 60px; }
-.bl-respot-label { font-size: 11px; color: var(--text-secondary); display: flex; align-items: center; gap: 3px; white-space: nowrap; cursor: pointer; }
+.bl-respot-label { font-size: calc(11px * var(--bl-scale, 1)); color: var(--text-secondary); display: flex; align-items: center; gap: 3px; white-space: nowrap; cursor: pointer; }
 .bl-respot-label.hidden { display: none; }
-.bl-mode { width: 60px; font-size: 11px; padding: 3px 2px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-primary); border-radius: 3px; }
+/* DUPE chip — POTA dupe detection during an activation. Bright red so it
+   reads at a glance during a pileup; native title= tooltip carries the
+   "worked at HH:MM on FF.FFF MHz CW" detail. */
+.bl-dupe {
+  display: inline-flex;
+  align-items: center;
+  font-size: calc(10px * var(--bl-scale, 1));
+  font-weight: 800;
+  letter-spacing: 0.5px;
+  padding: calc(2px * var(--bl-scale, 1)) calc(6px * var(--bl-scale, 1));
+  border-radius: 3px;
+  background: var(--accent-red, #e94560);
+  color: #fff;
+  cursor: help;
+  user-select: none;
+}
+.bl-dupe.hidden { display: none; }
+.bl-mode { width: calc(60px * var(--bl-scale, 1)); font-size: calc(11px * var(--bl-scale, 1)); padding: calc(3px * var(--bl-scale, 1)) 2px; background: var(--bg-input); color: var(--text-primary); border: 1px solid var(--border-primary); border-radius: 3px; }
 .bl-rst-group { display: flex; align-items: center; gap: 2px; }
-.bl-rst-label { font-size: 10px; color: var(--text-tertiary); font-weight: 600; }
-.bl-rst { width: 36px; text-align: center; }
-.bl-time { width: 52px; text-align: center; font-variant-numeric: tabular-nums; }
+.bl-rst-label { font-size: calc(10px * var(--bl-scale, 1)); color: var(--text-tertiary); font-weight: 600; }
+.bl-rst { width: calc(36px * var(--bl-scale, 1)); text-align: center; }
+.bl-time { width: calc(52px * var(--bl-scale, 1)); text-align: center; font-variant-numeric: tabular-nums; }
 .bl-log-btn {
-  font-size: 11px;
-  padding: 3px 12px;
+  font-size: calc(11px * var(--bl-scale, 1));
+  padding: calc(3px * var(--bl-scale, 1)) calc(12px * var(--bl-scale, 1));
   background: var(--accent-green-btn);
   color: #000;
   border: none;
@@ -5821,3 +6168,266 @@ main.banner-logger-active #event-progress-overlay {
 .bl-log-btn:hover { filter: brightness(1.15); }
 .bl-log-btn:disabled { opacity: 0.5; cursor: default; }
 
+
+/* ── WebSDR station picker (Settings → WebSDR → Browse...) ───────────── */
+#kiwi-picker-list .kiwi-station-row { display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;margin:4px 0;border:1px solid var(--border);border-radius:4px;background:var(--bg-secondary,#0f1419);transition:background 0.1s; }
+#kiwi-picker-list .kiwi-station-row:hover { background:var(--bg-input,#16213e); }
+#kiwi-picker-list .kiwi-station-row.recommended { border-left:3px solid var(--accent-gold,#f0a500); }
+#kiwi-picker-list .kiwi-station-meta { flex:1;min-width:0; }
+#kiwi-picker-list .kiwi-station-name { font-weight:600;font-size:13px; }
+#kiwi-picker-list .kiwi-station-name .kiwi-recommend-badge { display:inline-block;font-size:10px;font-weight:normal;color:var(--accent-gold,#f0a500);margin-left:6px;padding:1px 6px;border:1px solid var(--accent-gold,#f0a500);border-radius:8px; }
+#kiwi-picker-list .kiwi-station-loc { font-size:11px;color:var(--text-muted);margin-top:2px; }
+#kiwi-picker-list .kiwi-station-tech { font-size:11px;color:var(--text-muted);font-family:monospace;margin-top:2px; }
+#kiwi-picker-list .kiwi-station-notes { font-size:11px;color:var(--text-muted);font-style:italic;margin-top:2px; }
+#kiwi-picker-list .kiwi-section { font-size:11px;text-transform:uppercase;letter-spacing:0.5px;color:var(--text-muted);margin:14px 0 4px;padding-bottom:2px;border-bottom:1px solid var(--border); }
+#kiwi-picker-list .kiwi-section:first-child { margin-top:6px; }
+#kiwi-picker-list .kiwi-use-btn { background:var(--accent-blue,#4fc3f7);color:#000;border:none;padding:5px 12px;border-radius:3px;cursor:pointer;font-size:12px;font-weight:600;white-space:nowrap; }
+#kiwi-picker-list .kiwi-use-btn:hover { background:#80d8ff; }
+#kiwi-picker-list .kiwi-empty { padding:20px;text-align:center;color:var(--text-muted);font-size:12px; }
+
+/* --- Conditions view (Solar + Propagation) ----------------------------- */
+#conditions-view {
+  padding:8px 12px 12px;
+  overflow-y:auto;
+  height:calc(100vh - 96px);
+  background:var(--bg-primary);
+}
+.conditions-header {
+  display:flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:0 2px 6px;margin-bottom:8px;
+  border-bottom:1px solid var(--border-primary);
+}
+.conditions-header h2 {
+  font-size:13px;color:var(--text-primary);font-weight:600;margin:0;
+}
+.conditions-updated {
+  color:var(--text-tertiary);font-size:11px;font-family:monospace;
+  padding:2px 6px;background:var(--bg-panel);border-radius:3px;
+}
+#conditions-refresh-btn {
+  background:var(--bg-tertiary);color:var(--text-primary);
+  border:1px solid var(--border-secondary);
+  padding:3px 10px;border-radius:3px;cursor:pointer;font-size:11px;
+  transition:background 0.15s, border-color 0.15s;
+}
+#conditions-refresh-btn:hover {
+  background:var(--bg-hover);border-color:var(--accent-blue);
+}
+.conditions-help-text {
+  color:var(--text-tertiary);font-size:10px;margin-left:auto;
+  font-style:italic;max-width:380px;text-align:right;line-height:1.3;
+}
+.conditions-body {
+  display:grid;
+  grid-template-columns:repeat(12, 1fr);
+  gap:8px;
+  align-items:start;
+}
+.conditions-empty {
+  color:var(--text-tertiary);font-style:italic;
+  padding:40px;text-align:center;grid-column:1/-1;
+  background:var(--bg-panel);border-radius:6px;
+}
+.cond-card {
+  background:var(--bg-secondary);
+  border:1px solid var(--border-primary);
+  border-radius:5px;
+  padding:7px 10px 9px 12px;
+  position:relative;
+  overflow:hidden;
+}
+.cond-card::before {
+  content:"";position:absolute;left:0;top:0;bottom:0;width:2px;
+  background:var(--accent-blue);opacity:0.6;
+}
+.cond-card.card-geo::before    { background:var(--accent-green); }
+.cond-card.card-bands::before  { background:#f0a500; }
+.cond-card.card-vhf::before    { background:#e040fb; }
+.cond-card.card-kp::before     { background:var(--accent-red); }
+.cond-card.card-alerts::before { background:var(--text-tertiary); }
+.cond-card h3 {
+  margin:0 0 6px;font-size:10px;text-transform:uppercase;letter-spacing:1px;
+  color:var(--text-tertiary);font-weight:700;
+}
+/* Span layout: solar+geo are hero cards on row 1 (each 6/12), then narrower
+   utility cards in row 2. Falls back gracefully on narrow windows. */
+.cond-card.card-solar  { grid-column:span 6; }
+.cond-card.card-geo    { grid-column:span 6; }
+.cond-card.card-bands  { grid-column:span 4; }
+.cond-card.card-vhf    { grid-column:span 4; }
+.cond-card.card-kp     { grid-column:span 4; }
+.cond-card.card-alerts { grid-column:1 / -1; }
+@media (max-width: 1100px) {
+  .cond-card.card-solar,
+  .cond-card.card-geo   { grid-column:span 12; }
+  .cond-card.card-bands,
+  .cond-card.card-vhf,
+  .cond-card.card-kp    { grid-column:span 6; }
+}
+@media (max-width: 700px) {
+  .cond-card.card-bands,
+  .cond-card.card-vhf,
+  .cond-card.card-kp    { grid-column:span 12; }
+}
+
+/* Hero metrics — big number + small label, like a Bloomberg terminal tile. */
+.cond-hero-row {
+  display:grid;grid-template-columns:repeat(4, 1fr);gap:5px;
+  margin-bottom:7px;
+}
+.cond-hero {
+  background:var(--bg-panel);border:1px solid var(--border-primary);
+  border-radius:3px;padding:4px 6px 5px;text-align:center;
+  display:flex;flex-direction:column;justify-content:center;align-items:center;
+  gap:0;
+}
+.cond-hero .hero-label {
+  font-size:9px;text-transform:uppercase;letter-spacing:0.8px;
+  color:var(--text-tertiary);font-weight:600;
+}
+.cond-hero .hero-value {
+  font-size:19px;font-weight:700;font-family:monospace;
+  line-height:1.1;color:var(--text-primary);margin:1px 0;
+}
+.cond-hero .hero-sub {
+  font-size:9px;color:var(--text-secondary);font-family:monospace;
+  line-height:1.1;
+}
+/* Severity colors come from --cond-* tokens defined in :root and the
+   [data-theme="light"] block, so the same .good/.warn/.bad classes
+   read well on both backgrounds. text-shadow is dark-only (a thin
+   black halo helps the bright lemon read on midnight blue; on light
+   bg it'd just smudge the dark amber). */
+.cond-hero.good .hero-value { color:var(--cond-good); }
+.cond-hero.warn .hero-value { color:var(--cond-warn); text-shadow:var(--cond-warn-shadow); }
+.cond-hero.bad  .hero-value { color:var(--cond-bad); }
+.cond-hero.good .hero-sub   { color:var(--cond-good); font-weight:600; }
+.cond-hero.warn .hero-sub   { color:var(--cond-warn); font-weight:600; }
+.cond-hero.bad  .hero-sub   { color:var(--cond-bad);  font-weight:600; }
+.cond-hero.good { border-color:var(--cond-good-border); background:var(--cond-good-bg); }
+.cond-hero.warn { border-color:var(--cond-warn-border); background:var(--cond-warn-bg); }
+.cond-hero.bad  { border-color:var(--cond-bad-border);  background:var(--cond-bad-bg); }
+.cond-hero { cursor:help; }
+
+/* Secondary metrics — small two-column key/value strip. */
+.cond-kv {
+  display:grid;grid-template-columns:repeat(3, 1fr);
+  gap:1px 12px;font-size:11px;
+}
+.cond-kv .kv-row {
+  display:flex;justify-content:space-between;align-items:baseline;
+  padding:1px 0;
+}
+.cond-kv .kv-label {
+  color:var(--text-tertiary);font-size:10px;
+}
+.cond-kv .kv-value {
+  color:var(--text-primary);font-family:monospace;font-size:11px;
+  font-weight:600;
+}
+.cond-kv .kv-value.good { color:var(--cond-good); }
+.cond-kv .kv-value.warn { color:var(--cond-warn); }
+.cond-kv .kv-value.bad  { color:var(--cond-bad); }
+.cond-kv .kv-value.dim  { color:var(--text-tertiary);font-weight:normal; }
+
+/* Bands table */
+.cond-bands-table {
+  width:100%;border-collapse:collapse;font-size:12px;
+}
+.cond-bands-table th {
+  padding:2px 6px;text-align:left;
+  color:var(--text-tertiary);font-weight:600;
+  text-transform:uppercase;font-size:9px;letter-spacing:1px;
+  border-bottom:1px solid var(--border-primary);
+}
+.cond-bands-table td {
+  padding:2px 6px;border-bottom:1px solid var(--bg-panel);
+  line-height:1.3;
+}
+.cond-bands-table tr:last-child td { border-bottom:none; }
+.cond-bands-table tr:hover td { background:var(--bg-panel); }
+.cond-bands-table td.band-name {
+  font-family:monospace;color:var(--text-primary);font-weight:600;
+}
+.cond-cell {
+  display:inline-block;padding:2px 9px;border-radius:10px;
+  font-size:10px;font-weight:700;font-family:monospace;
+  text-transform:uppercase;letter-spacing:0.5px;min-width:42px;text-align:center;
+}
+.cond-cell.good    { background:var(--cond-good-bg); color:var(--cond-good); }
+.cond-cell.fair    { background:var(--cond-warn-bg); color:var(--cond-warn); text-shadow:var(--cond-warn-shadow); }
+.cond-cell.poor    { background:var(--cond-bad-bg);  color:var(--cond-bad); }
+.cond-cell.open    { background:var(--cond-good-bg); color:var(--cond-good); }
+.cond-cell.closed  { background:rgba(160,160,180,0.10); color:var(--text-dim); }
+.cond-cell.unknown { background:rgba(160,160,180,0.10); color:var(--text-dim); }
+
+/* Kp sparkline */
+.kp-spark-wrap {
+  background:var(--bg-panel);border:1px solid var(--border-primary);
+  border-radius:4px;padding:14px 8px 4px;
+}
+.kp-spark {
+  display:flex;align-items:flex-end;gap:3px;height:50px;
+  position:relative;
+}
+.kp-spark::before {
+  content:"";position:absolute;left:0;right:0;top:0;height:1px;
+  background:repeating-linear-gradient(to right, var(--border-primary) 0 4px, transparent 4px 8px);
+}
+.kp-spark .bar {
+  flex:1;min-width:10px;border-radius:3px 3px 0 0;position:relative;
+  background:var(--cond-good);
+  transition:height 0.3s ease-out;cursor:default;
+}
+.kp-spark .bar.warn { background:var(--cond-warn-fill); }
+.kp-spark .bar.bad  { background:var(--cond-bad); }
+.kp-spark .bar:hover { filter:brightness(1.25); }
+.kp-spark .bar .lbl {
+  position:absolute;top:-14px;left:50%;transform:translateX(-50%);
+  font-size:9px;color:var(--text-secondary);font-family:monospace;font-weight:600;
+}
+.kp-spark-axis {
+  display:flex;justify-content:space-between;
+  font-size:9px;color:var(--text-tertiary);
+  margin-top:3px;font-family:monospace;
+}
+.kp-current-strip {
+  display:flex;justify-content:space-between;align-items:baseline;
+  margin-top:5px;padding-top:4px;border-top:1px solid var(--border-primary);
+  font-size:11px;color:var(--text-tertiary);
+}
+.kp-current-strip strong {
+  color:var(--text-primary);font-family:monospace;font-size:12px;margin-left:3px;
+}
+
+/* Alerts */
+.cond-alerts {
+  list-style:none;padding:0;margin:0;
+  max-height:180px;overflow-y:auto;
+  display:flex;flex-direction:column;gap:3px;
+}
+.cond-alerts li {
+  background:var(--bg-panel);border:1px solid var(--border-primary);
+  border-left:3px solid var(--accent-blue);
+  border-radius:3px;
+  padding:4px 8px;font-size:11px;
+}
+.cond-alerts li.warn   { border-left-color:var(--cond-warn-border); background:var(--cond-warn-bg); }
+.cond-alerts li.severe { border-left-color:var(--cond-bad-border); background:var(--cond-bad-bg); }
+.cond-alerts .alert-time {
+  color:var(--text-tertiary);font-family:monospace;font-size:9px;
+  display:inline-block;margin-right:6px;text-transform:uppercase;letter-spacing:0.5px;
+}
+.cond-alerts .alert-msg {
+  color:var(--text-secondary);
+  font-family:monospace;font-size:10px;
+  line-height:1.3;max-height:36px;overflow:hidden;
+  white-space:nowrap;text-overflow:ellipsis;display:block;
+}
+.cond-alerts li:hover .alert-msg {
+  white-space:pre-wrap;max-height:none;overflow:visible;
+}
+.cond-alerts-empty {
+  color:var(--text-tertiary);font-style:italic;font-size:11px;
+  padding:8px;text-align:center;background:var(--bg-panel);border-radius:4px;
+}

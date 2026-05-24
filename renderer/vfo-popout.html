@@ -128,6 +128,10 @@
     .op-call { color: var(--accent-blue); font-weight: bold; font-size: 28px; font-family: 'Consolas', monospace; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .op-detail { color: var(--text-secondary); font-size: 16px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .op-ref { color: var(--accent-green); font-weight: bold; font-size: 17px; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .op-dupe { display: inline-block; background: var(--accent-red, #e94560); color: #fff; font-weight: 800; font-size: 12px; letter-spacing: 0.6px; padding: 2px 8px; border-radius: 4px; margin-left: 8px; vertical-align: middle; cursor: help; }
+    /* HF Net card — distinctive pill to separate from operator/park info. */
+    .op-net-name { color: #ffd740; font-weight: bold; font-size: 22px; font-family: inherit; display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .op-net-badge { display: inline-block; background: #ffd740; color: #000; font-weight: 800; font-size: 11px; letter-spacing: 1px; padding: 2px 8px; border-radius: 999px; margin-top: 2px; }
     /* 2-3 ops: one line per op */
     .op-multi-line { display: block; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.5; }
     .op-multi-line .op-ml-call { color: var(--accent-blue); font-weight: bold; font-family: 'Consolas', monospace; }
@@ -226,11 +230,19 @@
     .profile-item:hover { background: var(--bg-btn-hover); }
     .profile-name { font-weight: bold; color: var(--text-primary); flex: 1; }
     .profile-detail { font-size: 11px; color: var(--text-dim); font-family: monospace; }
-    .profile-del {
-      background: none; border: none; color: var(--text-dimmer); font-size: 16px;
+    .profile-del, .profile-edit {
+      background: none; border: none; color: var(--text-dimmer); font-size: 14px;
       cursor: pointer; padding: 0 4px;
     }
     .profile-del:hover { color: #e94560; }
+    .profile-edit:hover { color: var(--accent-blue, #4fc3f7); }
+    .profile-name-edit {
+      flex: 1; background: var(--bg-input); border: 1px solid var(--accent-blue, #4fc3f7);
+      color: var(--text-primary); padding: 2px 6px; border-radius: 3px; font-size: 13px;
+      font-family: inherit; min-width: 0;
+    }
+    .profile-item.editing { background: var(--bg-btn-hover); }
+    .profile-item.editing:hover { background: var(--bg-btn-hover); }
     .profile-add-row {
       display: flex; gap: 6px; padding: 8px 0;
     }
@@ -294,7 +306,7 @@
       flex: 1; padding: 10px;
       font-size: 14px; font-weight: bold; border: 2px solid var(--accent-gold);
       background: var(--bg-btn); color: var(--accent-gold); border-radius: 6px; cursor: pointer;
-      text-align: center; user-select: none; display: none;
+      text-align: center; user-select: none;
     }
     .sdr-btn-vfo:hover { background: var(--bg-btn-hover); }
     .sdr-btn-vfo.active { background: var(--accent-gold); color: #1a1a2e; }
@@ -396,15 +408,97 @@
         <div class="meter-bar-wrap"><div class="meter-bar" id="swr-bar"></div></div>
         <span class="meter-text" id="swr-text">&mdash;</span>
       </div>
+      <div class="meter-row">
+        <span class="meter-label">ALC</span>
+        <div class="meter-bar-wrap"><div class="meter-bar" id="alc-bar"></div></div>
+        <span class="meter-text" id="alc-text">&mdash;</span>
+      </div>
+      <div class="meter-row" title="PC-side peak audio level being sent to the radio's USB CODEC. If this rises during voice macros / PTT-Mic but ALC stays flat, the radio's USB MOD LEVEL needs to be raised. If both stay flat, check Windows audio output device + the radio's AF Output Level menu.">
+        <span class="meter-label">TX</span>
+        <div class="meter-bar-wrap"><div class="meter-bar" id="tx-peak-bar"></div></div>
+        <span class="meter-text" id="tx-peak-text">&mdash;</span>
+      </div>
+      <div class="meter-row" title="Radio audio monitor volume — how loud the click-to-listen (speaker button) audio plays. Independent of your PC's master volume.">
+        <span class="meter-label">VOL</span>
+        <input type="range" id="vol-slider" min="0" max="150" value="100" style="flex:1;margin:0 2px;accent-color:#4fc3f7;">
+        <span class="meter-text" id="vol-text">100%</span>
+      </div>
     </div>
     <div class="widget-section" id="widget-ptt-row">
       <div class="ptt-log-row">
         <button class="ptt-btn" id="ptt-btn" style="display:none;">PTT</button>
         <button class="log-btn-vfo" id="log-btn-vfo" style="display:none;">LOG</button>
       </div>
+      <!-- TX EQ + compressor controls. Visible whenever the PTT widget
+           is on; the actual DSP only fires while PTT is held + the mic
+           is open. State is shared with Settings dialog + ECHOCAT iOS
+           via the tx-eq-update broadcast. -->
+      <div class="vfo-tx-eq-row" id="vfo-tx-eq-row" style="display:none;padding:4px 8px;font-size:11px;color:var(--text-muted);align-items:center;gap:6px;flex-wrap:wrap;">
+        <label style="display:flex;align-items:center;gap:4px;cursor:pointer;">
+          <input type="checkbox" id="vfo-tx-eq-enabled">
+          <span>TX EQ</span>
+        </label>
+        <select id="vfo-tx-eq-preset" style="flex:1;min-width:90px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:2px 4px;border-radius:3px;font-size:11px;">
+          <option value="ragchew">Ragchew</option>
+          <option value="pileup">Pileup</option>
+          <option value="dx">DX</option>
+          <option value="custom">Custom</option>
+        </select>
+        <button id="vfo-tx-eq-rig-default-btn" type="button" title="Save current EQ as the default for the currently-active rig profile" style="font-size:10px;padding:2px 6px;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);border-radius:3px;cursor:pointer;">Save as rig default</button>
+        <!-- VU meter — pre (post-EQ, pre-comp) vs post (post-makeup).
+             Visible only when EQ is enabled; the gap between the two
+             bars is the gain reduction the compressor is applying. -->
+        <div id="vfo-tx-eq-meter" style="display:none;flex-basis:100%;align-items:center;gap:6px;padding-top:4px;">
+          <span style="font-size:9px;color:var(--text-dim);min-width:24px;">Pre</span>
+          <div style="flex:1;height:6px;background:var(--bg-input);border:1px solid var(--border);border-radius:2px;overflow:hidden;">
+            <div id="vfo-tx-eq-pre-bar" style="height:100%;width:0%;background:var(--accent-blue);transition:width 0.05s linear;"></div>
+          </div>
+          <span style="font-size:9px;color:var(--text-dim);min-width:24px;">Post</span>
+          <div style="flex:1;height:6px;background:var(--bg-input);border:1px solid var(--border);border-radius:2px;overflow:hidden;">
+            <div id="vfo-tx-eq-post-bar" style="height:100%;width:0%;background:var(--accent-green);transition:width 0.05s linear;"></div>
+          </div>
+        </div>
+        <!-- Custom sliders. Shown only when preset === 'custom'. Each
+             change is persisted live via setTxEq so muscle-memory tweaks
+             stick across PTT cycles. -->
+        <details id="vfo-tx-eq-custom" style="display:none;flex-basis:100%;margin-top:4px;">
+          <summary style="cursor:pointer;font-size:10px;color:var(--text-dim);">Custom EQ + Compressor</summary>
+          <div class="vfo-tx-eq-sliders" style="display:grid;grid-template-columns:auto 1fr auto;column-gap:6px;row-gap:3px;margin-top:4px;font-size:10px;color:var(--text-dim);">
+            <span title="Low shelf gain at 120 Hz">Low (120 Hz)</span>
+            <input type="range" id="vfo-tx-eq-low" min="-12" max="12" step="0.5" value="0">
+            <span id="vfo-tx-eq-low-val">0 dB</span>
+            <span title="High shelf gain at 2 kHz">High (2 kHz)</span>
+            <input type="range" id="vfo-tx-eq-high" min="-12" max="12" step="0.5" value="0">
+            <span id="vfo-tx-eq-high-val">0 dB</span>
+            <span title="Compressor threshold — below this is uncompressed">Threshold</span>
+            <input type="range" id="vfo-tx-eq-thr" min="-60" max="0" step="1" value="-24">
+            <span id="vfo-tx-eq-thr-val">-24 dB</span>
+            <span title="Compression ratio (inputs above threshold are reduced by this factor)">Ratio</span>
+            <input type="range" id="vfo-tx-eq-ratio" min="1" max="20" step="0.5" value="2">
+            <span id="vfo-tx-eq-ratio-val">2:1</span>
+            <span title="Attack time in ms (how fast comp kicks in)">Attack</span>
+            <input type="range" id="vfo-tx-eq-attack" min="0" max="100" step="1" value="3">
+            <span id="vfo-tx-eq-attack-val">3 ms</span>
+            <span title="Release time in ms (how fast comp lets go)">Release</span>
+            <input type="range" id="vfo-tx-eq-release" min="10" max="1000" step="10" value="250">
+            <span id="vfo-tx-eq-release-val">250 ms</span>
+            <span title="Soft-knee width in dB (smooths the comp curve around threshold)">Knee</span>
+            <input type="range" id="vfo-tx-eq-knee" min="0" max="40" step="1" value="30">
+            <span id="vfo-tx-eq-knee-val">30 dB</span>
+            <span title="Make-up gain after compression — compensates for level lost to comp">Makeup</span>
+            <input type="range" id="vfo-tx-eq-makeup" min="0" max="24" step="0.5" value="0">
+            <span id="vfo-tx-eq-makeup-val">0 dB</span>
+          </div>
+        </details>
+      </div>
     </div>
     <div class="widget-section" id="widget-kiwi">
       <div class="ptt-log-row" id="kiwi-btn-row"></div>
+      <div id="kiwi-volume-row" style="display:none;align-items:center;gap:8px;padding:4px 8px;font-size:11px;color:var(--text-muted);">
+        <span style="min-width:42px;">Volume</span>
+        <input type="range" id="kiwi-volume" min="0" max="150" value="80" style="flex:1;">
+        <span id="kiwi-volume-val" style="min-width:32px;text-align:right;">80%</span>
+      </div>
     </div>
     <div class="widget-section" id="widget-cw-controls">
       <div class="cw-ctrl-row">
@@ -540,10 +634,11 @@
         <select id="mic-select" style="width:100%;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:4px 6px;border-radius:4px;font-size:12px;"></select>
       </div>
       <label class="settings-toggle"><input type="checkbox" id="w-op-photo"> Operator Photo (QRZ)</label>
+      <label class="settings-toggle"><input type="checkbox" id="w-bearing"> Beam Heading (bearing to spot)</label>
       <label class="settings-toggle"><input type="checkbox" id="w-cw"> CW Macros</label>
       <label class="settings-toggle"><input type="checkbox" id="w-cw-controls"> CW Speed / Text Input</label>
       <label class="settings-toggle"><input type="checkbox" id="w-voice"> Voice Macros</label>
-      <div class="section-label">WebSDR (KiwiSDR)</div>
+      <div class="section-label">WebSDR</div>
       <label class="settings-toggle"><input type="checkbox" id="w-kiwi"> Enable WebSDR RX</label>
       <div id="kiwi-config" style="padding-left:24px;display:none;">
         <select id="kiwi-station-select" style="width:100%;background:var(--bg-input);border:1px solid var(--border);color:var(--text-primary);padding:4px 8px;border-radius:4px;font-size:12px;margin:4px 0;">
@@ -568,6 +663,9 @@
   </div>
   <div class="vfo-lock-toast" id="vfo-lock-toast">🔒 VFO Locked — Unlock VFO to change frequency</div>
 
+<!-- Shared TX EQ chain (Phase 1). Also loaded by remote-audio.html so
+     both audio sources apply identical DSP. -->
+<script src="tx-eq-chain.js"></script>
 <script>
 // --- State ---
 let currentFreqHz = 0;
@@ -1126,11 +1224,19 @@ function renderProfiles() {
     item.innerHTML = `
       <span class="profile-name">${esc(p.name)}</span>
       <span class="profile-detail">${freqMhz} MHz ${p.mode || ''}${p.filterWidth ? ' BW:' + p.filterWidth : ''}</span>
+      <button class="profile-edit" title="Rename profile">&#x270E;</button>
       <button class="profile-del" title="Delete profile">&times;</button>
     `;
+    const nameEl = item.querySelector('.profile-name');
     item.addEventListener('click', (e) => {
       if (e.target.closest('.profile-del')) return;
+      if (e.target.closest('.profile-edit')) return;
+      if (item.classList.contains('editing')) return;
       applyProfile(p);
+    });
+    item.querySelector('.profile-edit').addEventListener('click', (e) => {
+      e.stopPropagation();
+      beginRenameProfile(item, nameEl, p, i);
     });
     item.querySelector('.profile-del').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -1140,6 +1246,37 @@ function renderProfiles() {
     });
     list.appendChild(item);
   });
+}
+
+// Inline rename: replace the name span with an input, commit on blur/Enter,
+// cancel on Esc. Click-to-apply is suppressed via the .editing class.
+function beginRenameProfile(item, nameEl, profile, index) {
+  if (item.classList.contains('editing')) return;
+  item.classList.add('editing');
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'profile-name-edit';
+  input.value = profile.name || '';
+  input.maxLength = 64;
+  nameEl.replaceWith(input);
+  input.focus();
+  input.select();
+  let committed = false;
+  const finish = (commit) => {
+    if (committed) return;
+    committed = true;
+    const newName = (input.value || '').trim();
+    if (commit && newName && newName !== profile.name) {
+      profiles[index] = { ...profile, name: newName };
+      saveProfiles();
+    }
+    renderProfiles();
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener('blur', () => finish(true));
 }
 
 function renderInlineProfiles() {
@@ -1190,6 +1327,18 @@ async function saveProfiles() {
   renderInlineProfiles();
 }
 
+// Listen for profile-list changes initiated elsewhere (typically the
+// ECHOCAT phone's VFO Profiles widget). Re-render both the tab and the
+// inline collapsed view so the user sees the phone's add/delete here
+// immediately without a manual reload.
+if (window.api && typeof window.api.onVfoProfilesChanged === 'function') {
+  window.api.onVfoProfilesChanged((list) => {
+    profiles = Array.isArray(list) ? list : [];
+    renderProfiles();
+    renderInlineProfiles();
+  });
+}
+
 document.getElementById('profile-save-btn').addEventListener('click', async () => {
   const name = document.getElementById('profile-name-input').value.trim();
   if (!name) { document.getElementById('profile-name-input').focus(); return; }
@@ -1212,7 +1361,7 @@ function esc(s) {
 
 // --- Widget visibility ---
 const WIDGETS = ['smeter', 'ptt', 'log', 'cw', 'cw-controls', 'voice'];
-let vfoWidgets = { smeter: false, ptt: false, log: false, cw: false, 'cw-controls': false, voice: false };
+let vfoWidgets = { smeter: false, ptt: false, log: false, cw: false, 'cw-controls': false, voice: false, bearing: false };
 const SECTIONS = ['dial', 'solar', 'step', 'band', 'filter', 'filter-slider', 'controls', 'profiles-inline'];
 let vfoSections = { dial: true, solar: true, step: true, band: true, filter: true, 'filter-slider': true, controls: true, 'profiles-inline': false };
 
@@ -1245,6 +1394,8 @@ function applyWidgets() {
   pttBtnEl.style.display = vfoWidgets.ptt ? '' : 'none';
   logBtnEl.style.display = vfoWidgets.log ? '' : 'none';
   if (micSelectRow) micSelectRow.style.display = vfoWidgets.ptt ? '' : 'none';
+  const vfoTxEqRowEl = document.getElementById('vfo-tx-eq-row');
+  if (vfoTxEqRowEl) vfoTxEqRowEl.style.display = vfoWidgets.ptt ? 'flex' : 'none';
   if (vfoWidgets.ptt) populateMicDevices();
 }
 
@@ -1268,6 +1419,7 @@ const wSmeter = document.getElementById('w-smeter');
 const wPtt = document.getElementById('w-ptt');
 const wLog = document.getElementById('w-log');
 const wOpPhoto = document.getElementById('w-op-photo');
+const wBearing = document.getElementById('w-bearing');
 const wCw = document.getElementById('w-cw');
 const wCwControls = document.getElementById('w-cw-controls');
 const wVoice = document.getElementById('w-voice');
@@ -1286,6 +1438,7 @@ function syncSettingsCheckboxes() {
   wPtt.checked = !!vfoWidgets.ptt;
   wLog.checked = !!vfoWidgets.log;
   wOpPhoto.checked = !!vfoWidgets['op-photo'];
+  wBearing.checked = !!vfoWidgets.bearing;
   wCw.checked = !!vfoWidgets.cw;
   wCwControls.checked = !!vfoWidgets['cw-controls'];
   wVoice.checked = !!vfoWidgets.voice;
@@ -1299,17 +1452,21 @@ function syncSettingsCheckboxes() {
   sProfilesInline.checked = !!vfoSections['profiles-inline'];
 }
 
-[wSmeter, wPtt, wLog, wOpPhoto, wCw, wCwControls, wVoice].forEach(cb => {
+[wSmeter, wPtt, wLog, wOpPhoto, wBearing, wCw, wCwControls, wVoice].forEach(cb => {
   cb.addEventListener('change', () => {
     vfoWidgets.smeter = wSmeter.checked;
     vfoWidgets.ptt = wPtt.checked;
     vfoWidgets.log = wLog.checked;
     vfoWidgets['op-photo'] = wOpPhoto.checked;
+    vfoWidgets.bearing = wBearing.checked;
     vfoWidgets.cw = wCw.checked;
     vfoWidgets['cw-controls'] = wCwControls.checked;
     vfoWidgets.voice = wVoice.checked;
     applyWidgets();
     saveWidgets();
+    // Re-render the currently displayed op-card so bearing / op-photo
+    // toggles take effect without waiting for the next tuned-spot push.
+    if (_lastOpsPayload) renderOpInfo(_lastOpsPayload);
   });
 });
 
@@ -1385,6 +1542,87 @@ const smeterBar = document.getElementById('smeter-bar');
 const smeterText = document.getElementById('smeter-text');
 const swrBar = document.getElementById('swr-bar');
 const swrText = document.getElementById('swr-text');
+const alcBar = document.getElementById('alc-bar');
+const alcText = document.getElementById('alc-text');
+const txPeakBar = document.getElementById('tx-peak-bar');
+const txPeakText = document.getElementById('tx-peak-text');
+
+// --- PC-side TX peak meter ---
+// Two feeds are mixed (max wins) into one bar:
+//  1. Local analyser  — voice macro / PTT-Mic, attached on TX start.
+//  2. Remote IPC peak — ECHOCAT phone audio, pushed every ~30ms by the
+//     hidden remote-audio bridge through main.js.
+// The bar is driven by a single render loop with peak-hold + decay so brief
+// peaks remain readable, and so the meter falls back to "—" when both feeds
+// stop. Compared with the radio-side ALC bar, this isolates "PC isn't sending
+// audio" from "radio's USB MOD LEVEL is too low" — exactly the question that
+// comes up when an IC-7300 user reports quiet TX audio.
+let _txMeterAnalyser = null;
+let _txMeterAnalyserBuf = null;
+let _txMeterRemotePeak = 0;
+let _txMeterRemoteUntil = 0;
+let _txMeterRaf = null;
+let _txMeterPeakHold = 0;
+let _txMeterPeakHoldUntil = 0;
+function _txMeterTick() {
+  const now = performance.now();
+  let peak = 0;
+  if (_txMeterAnalyser) {
+    _txMeterAnalyser.getFloatTimeDomainData(_txMeterAnalyserBuf);
+    for (let i = 0; i < _txMeterAnalyserBuf.length; i++) {
+      const v = Math.abs(_txMeterAnalyserBuf[i]);
+      if (v > peak) peak = v;
+    }
+  }
+  if (now < _txMeterRemoteUntil && _txMeterRemotePeak > peak) peak = _txMeterRemotePeak;
+  if (peak >= _txMeterPeakHold) { _txMeterPeakHold = peak; _txMeterPeakHoldUntil = now + 800; }
+  else if (now > _txMeterPeakHoldUntil) { _txMeterPeakHold *= 0.92; }
+  const pct = Math.min(1, _txMeterPeakHold);
+  const color = pct < 0.005 ? '#666' : pct < 0.5 ? '#4ecca3' : pct < 0.85 ? '#ffd740' : '#e94560';
+  txPeakBar.style.width = (pct * 100) + '%';
+  txPeakBar.style.background = pct < 0.005 ? '#333' : color;
+  txPeakText.textContent = pct < 0.005 ? '—' : Math.round(pct * 100) + '%';
+  txPeakText.style.color = color;
+  // Keep ticking while either source is alive or while peak-hold is decaying.
+  if (_txMeterAnalyser || now < _txMeterRemoteUntil + 1500 || _txMeterPeakHold > 0.005) {
+    _txMeterRaf = requestAnimationFrame(_txMeterTick);
+  } else {
+    _txMeterRaf = null;
+  }
+}
+function _txMeterEnsureRunning() {
+  if (!_txMeterRaf) _txMeterRaf = requestAnimationFrame(_txMeterTick);
+}
+function attachTxMeter(audioCtx, source) {
+  if (!audioCtx || !source) return null;
+  // Drop any prior analyser — back-to-back voice macros otherwise pile up.
+  _txMeterAnalyser = null;
+  _txMeterAnalyserBuf = null;
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0.0;
+  source.connect(analyser);
+  _txMeterAnalyser = analyser;
+  _txMeterAnalyserBuf = new Float32Array(analyser.fftSize);
+  _txMeterEnsureRunning();
+  return analyser;
+}
+function releaseTxMeter() {
+  _txMeterAnalyser = null;
+  _txMeterAnalyserBuf = null;
+  // Don't blank the bar here — the render loop's decay handles fade-out, and
+  // a remote feed may still be active when a voice macro ends.
+  _txMeterEnsureRunning();
+}
+// Remote feed (ECHOCAT phone audio via remote-audio bridge).
+if (window.api && window.api.onTxMeter) {
+  window.api.onTxMeter((peak) => {
+    const v = Math.max(0, Math.min(1, Number(peak) || 0));
+    _txMeterRemotePeak = v;
+    _txMeterRemoteUntil = performance.now() + 200; // peak is fresh for 200ms
+    _txMeterEnsureRunning();
+  });
+}
 
 window.api.onSmeter((val) => {
   const pct = Math.min(100, (val / 255) * 100);
@@ -1424,17 +1662,45 @@ window.api.onSwrRatio((swr) => {
   swrText.style.color = color;
 });
 
+window.api.onAlc((val) => {
+  const pct = Math.min(1, val / 255);
+  const color = pct <= 0 ? '#666' : pct < 0.4 ? '#4ecca3' : pct < 0.7 ? '#ffd740' : pct < 0.9 ? '#f0a500' : '#e94560';
+  alcBar.style.width = (pct * 100) + '%';
+  alcBar.style.background = pct <= 0 ? '#333' : color;
+  alcText.textContent = pct <= 0 ? '\u2014' : Math.round(pct * 100) + '%';
+  alcText.style.color = color;
+});
+
 // --- PTT ---
 const pttBtn = document.getElementById('ptt-btn');
 let pttDown = false;
 let pttMicCtx = null;
 let pttMicStream = null;
+// Two output paths depending on the active rig:
+//   - daxTxDirect (SmartSDR Direct, K4 network): mic → EQ → AudioWorklet
+//     → IPC chunks → main packages as VITA-49 / K4 Opus → radio.
+//   - traditional rig: mic → EQ → AudioContext destination (setSinkId
+//     to the rig's USB CODEC sink).
+// Whichever applies, the EQ chain sits in the same spot, so toggling
+// the EQ on/off mid-cycle works identically for both rig types.
+let pttDaxWorklet = null;     // AudioWorkletNode that emits 24 kHz mono chunks
+let pttDaxCtx = null;          // AudioContext sized at 24 kHz when on daxTxDirect
+let pttSourceNode = null;      // active MediaStreamSource (held so live EQ updates can re-wire it)
+const pttEqChain = TxEqChain.create();
+let pttTxEqState = { enabled: false, preset: 'ragchew', customParams: null };
+// Pre + post compressor AnalyserNodes for the VU meter. Created lazily
+// once when PTT starts and kept across re-wires so the meter sample
+// loop has stable refs. Polled every 50 ms while PTT held.
+let pttPreTap = null;
+let pttPostTap = null;
+let pttMeterTimer = null;
 
 async function pttStart() {
   if (pttDown) return;
   pttDown = true;
   pttBtn.classList.add('active');
   pttBtn.textContent = 'TX';
+  if (kiwiGainNode) kiwiGainNode.gain.value = 0;
   // Start mic → radio TX
   {
     try {
@@ -1442,28 +1708,279 @@ async function pttStart() {
       const micConstraints = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
       if (pttMicDeviceId) micConstraints.deviceId = { exact: pttMicDeviceId };
       pttMicStream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints });
-      pttMicCtx = new AudioContext();
-      if (pttMicCtx.state === 'suspended') await pttMicCtx.resume();
-      if (s.remoteAudioOutput && pttMicCtx.setSinkId) {
-        await pttMicCtx.setSinkId(s.remoteAudioOutput);
+
+      // Same rule the audio bridge uses to decide between VITA-49 direct
+      // and the legacy DAX/CODEC sink path. Computed here from settings
+      // because the VFO popout doesn't get the bridge's config object.
+      const isDaxTxDirect =
+        (s.audioSource === 'smartsdr') ||
+        (s.catTarget && s.catTarget.type === 'k4-network');
+
+      if (isDaxTxDirect && window.api.daxTxChunk) {
+        // Direct path: mic → EQ → AudioWorklet → dax-tx-chunk IPC. Use a
+        // 24 kHz context so the worklet's downsample logic matches the
+        // bridge's. AudioWorklet module is shared with the bridge.
+        pttDaxCtx = new AudioContext({ sampleRate: 24000 });
+        await pttDaxCtx.audioWorklet.addModule('dax-tx-worklet.js');
+        if (pttDaxCtx.state === 'suspended') await pttDaxCtx.resume();
+        pttSourceNode = pttDaxCtx.createMediaStreamSource(pttMicStream);
+        pttDaxWorklet = new AudioWorkletNode(pttDaxCtx, 'dax-tx-processor');
+        pttDaxWorklet.port.onmessage = (ev) => {
+          if (ev.data) window.api.daxTxChunk(ev.data);
+        };
+        if (!pttPreTap)  { pttPreTap  = pttDaxCtx.createAnalyser(); pttPreTap.fftSize  = 1024; pttPreTap.smoothingTimeConstant = 0; }
+        if (!pttPostTap) { pttPostTap = pttDaxCtx.createAnalyser(); pttPostTap.fftSize = 1024; pttPostTap.smoothingTimeConstant = 0; }
+        TxEqChain.wire(pttEqChain, pttDaxCtx, pttSourceNode, pttDaxWorklet, { ...pttTxEqState, preTap: pttPreTap, postTap: pttPostTap });
+        // Keep the graph scheduled by terminating at a (muted) destination.
+        pttDaxWorklet.connect(pttDaxCtx.destination);
+        attachTxMeter(pttDaxCtx, pttSourceNode);
+      } else {
+        // Legacy path: mic → EQ → ctx.destination (setSinkId routes to
+        // the rig's USB CODEC sink via DAX or a USB audio device).
+        pttMicCtx = new AudioContext();
+        if (pttMicCtx.state === 'suspended') await pttMicCtx.resume();
+        if (s.remoteAudioOutput && pttMicCtx.setSinkId) {
+          await pttMicCtx.setSinkId(s.remoteAudioOutput);
+        }
+        pttSourceNode = pttMicCtx.createMediaStreamSource(pttMicStream);
+        if (!pttPreTap)  { pttPreTap  = pttMicCtx.createAnalyser(); pttPreTap.fftSize  = 1024; pttPreTap.smoothingTimeConstant = 0; }
+        if (!pttPostTap) { pttPostTap = pttMicCtx.createAnalyser(); pttPostTap.fftSize = 1024; pttPostTap.smoothingTimeConstant = 0; }
+        TxEqChain.wire(pttEqChain, pttMicCtx, pttSourceNode, pttMicCtx.destination, { ...pttTxEqState, preTap: pttPreTap, postTap: pttPostTap });
+        attachTxMeter(pttMicCtx, pttSourceNode);
       }
-      const source = pttMicCtx.createMediaStreamSource(pttMicStream);
-      source.connect(pttMicCtx.destination);
     } catch (e) {
       console.error('[VFO] Mic PTT failed:', e.message);
     }
   }
-  window.api.voiceMacroPtt(true);
+  // Start the VU meter loop. Polls pre + post taps every 50 ms and
+  // updates the meter bars in the EQ widget. Only fires while a tap
+  // exists (i.e. EQ enabled AND PTT held).
+  if (pttMeterTimer) clearInterval(pttMeterTimer);
+  pttMeterTimer = setInterval(_updateVfoTxEqMeter, 50);
+
+  // Use nakedPtt so SSB-over-DATA doesn't fire — this button just keys TX,
+  // it does not pump audio to the rig's USB CODEC. K4GDJ on FTDX101MP:
+  // hitting PTT in USB flipped the rig to PKTUSB, killing the rig mic and
+  // shifting the dial by the filter-width diff. (2026-05.)
+  window.api.nakedPtt(true);
 }
 function pttStop() {
   if (!pttDown) return;
   pttDown = false;
   pttBtn.classList.remove('active');
   pttBtn.textContent = 'PTT';
-  window.api.voiceMacroPtt(false);
-  // Stop mic
+  window.api.nakedPtt(false);
+  if (kiwiGainNode) kiwiGainNode.gain.value = kiwiVolume;
+  // Stop mic + tear down whichever audio context was used.
   if (pttMicStream) { pttMicStream.getTracks().forEach(t => t.stop()); pttMicStream = null; }
+  if (pttSourceNode) { try { pttSourceNode.disconnect(); } catch {} pttSourceNode = null; }
+  if (pttDaxWorklet) { try { pttDaxWorklet.disconnect(); } catch {} pttDaxWorklet = null; }
+  if (pttMeterTimer) { clearInterval(pttMeterTimer); pttMeterTimer = null; }
+  // Drop meter back to idle so the visible bars don't stick at last
+  // peak after PTT release.
+  const meterEl = document.getElementById('vfo-tx-eq-meter');
+  const preBar  = document.getElementById('vfo-tx-eq-pre-bar');
+  const postBar = document.getElementById('vfo-tx-eq-post-bar');
+  if (meterEl) meterEl.style.display = 'none';
+  if (preBar)  preBar.style.width = '0%';
+  if (postBar) postBar.style.width = '0%';
+  // AnalyserNodes are owned by the context they were created in — closing
+  // the context implicitly frees them. Clear refs so a fresh PTT cycle
+  // creates new ones (a node from a closed context throws on connect).
+  pttPreTap = null;
+  pttPostTap = null;
+  if (pttDaxCtx) { pttDaxCtx.close().catch(() => {}); pttDaxCtx = null; }
   if (pttMicCtx) { pttMicCtx.close().catch(() => {}); pttMicCtx = null; }
+  releaseTxMeter();
+}
+
+// --- TX EQ widget (Phase 1) ---
+const vfoTxEqEnabled = document.getElementById('vfo-tx-eq-enabled');
+const vfoTxEqPreset  = document.getElementById('vfo-tx-eq-preset');
+const vfoTxEqRow     = document.getElementById('vfo-tx-eq-row');
+function applyVfoTxEqUiState() {
+  if (vfoTxEqPreset) vfoTxEqPreset.style.opacity = pttTxEqState.enabled ? '1' : '0.5';
+}
+// Re-wire the live EQ chain in whichever context is currently running.
+// Reuses the persistent pttSourceNode rather than creating a new
+// MediaStreamSource per change (which would leak a node per click).
+function _rewireVfoTxEqLive() {
+  if (!pttSourceNode) return; // PTT not held — picked up on next pttStart
+  const wireOpts = { ...pttTxEqState, preTap: pttPreTap, postTap: pttPostTap };
+  if (pttDaxCtx && pttDaxWorklet) {
+    TxEqChain.wire(pttEqChain, pttDaxCtx, pttSourceNode, pttDaxWorklet, wireOpts);
+  } else if (pttMicCtx) {
+    TxEqChain.wire(pttEqChain, pttMicCtx, pttSourceNode, pttMicCtx.destination, wireOpts);
+  }
+}
+if (vfoTxEqEnabled) {
+  vfoTxEqEnabled.addEventListener('change', () => {
+    pttTxEqState = {
+      enabled: vfoTxEqEnabled.checked,
+      preset:  vfoTxEqPreset ? vfoTxEqPreset.value : 'ragchew',
+    };
+    applyVfoTxEqUiState();
+    _rewireVfoTxEqLive();
+    // Persist + broadcast via main so Settings dialog + bridge + iOS WS
+    // all see this change. main echoes the new state back through
+    // tx-eq-update; our onTxEqUpdate handler no-ops if the values match.
+    window.api.setTxEq(pttTxEqState);
+  });
+}
+if (vfoTxEqPreset) {
+  vfoTxEqPreset.addEventListener('change', () => {
+    pttTxEqState = {
+      enabled: vfoTxEqEnabled ? vfoTxEqEnabled.checked : false,
+      preset:  vfoTxEqPreset.value,
+      customParams: pttTxEqState.customParams,
+    };
+    _toggleVfoTxEqCustomPanel();
+    _rewireVfoTxEqLive();
+    window.api.setTxEq(pttTxEqState);
+  });
+}
+
+// --- Custom EQ sliders ---
+const vfoTxEqCustomDetails = document.getElementById('vfo-tx-eq-custom');
+const _customSliderIds = {
+  low: 'vfo-tx-eq-low', high: 'vfo-tx-eq-high', thr: 'vfo-tx-eq-thr',
+  ratio: 'vfo-tx-eq-ratio', attack: 'vfo-tx-eq-attack', release: 'vfo-tx-eq-release',
+  knee: 'vfo-tx-eq-knee', makeup: 'vfo-tx-eq-makeup',
+};
+function _toggleVfoTxEqCustomPanel() {
+  // Custom-only block visible when the preset dropdown is on 'custom'.
+  if (vfoTxEqCustomDetails) {
+    vfoTxEqCustomDetails.style.display = (pttTxEqState.preset === 'custom') ? '' : 'none';
+  }
+}
+function _hydrateCustomSliders() {
+  // Populate slider DOM from pttTxEqState.customParams (or zero-defaults
+  // when never set). Called any time customParams changes from outside
+  // (Settings, iOS WS, etc.) so the UI mirrors truth.
+  const p = pttTxEqState.customParams || TxEqChain.CUSTOM_DEFAULTS;
+  const setSliderValue = (id, value, suffix) => {
+    const el = document.getElementById(id);
+    const lbl = document.getElementById(id + '-val');
+    if (el) el.value = String(value);
+    if (lbl) lbl.textContent = String(value) + (suffix || '');
+  };
+  setSliderValue(_customSliderIds.low,     p.lowGainDb,  ' dB');
+  setSliderValue(_customSliderIds.high,    p.highGainDb, ' dB');
+  setSliderValue(_customSliderIds.thr,     p.threshold,  ' dB');
+  setSliderValue(_customSliderIds.ratio,   p.ratio,      ':1');
+  // attack + release stored in seconds; UI in ms for readability.
+  setSliderValue(_customSliderIds.attack,  Math.round(p.attack * 1000),  ' ms');
+  setSliderValue(_customSliderIds.release, Math.round(p.release * 1000), ' ms');
+  setSliderValue(_customSliderIds.knee,    p.knee,    ' dB');
+  setSliderValue(_customSliderIds.makeup,  p.makeupDb, ' dB');
+}
+function _readCustomSliders() {
+  // Build a customParams object from the current slider values.
+  const num = (id) => {
+    const el = document.getElementById(id);
+    return el ? parseFloat(el.value) : 0;
+  };
+  return {
+    lowGainDb:  num(_customSliderIds.low),
+    highGainDb: num(_customSliderIds.high),
+    threshold:  num(_customSliderIds.thr),
+    ratio:      num(_customSliderIds.ratio),
+    attack:     num(_customSliderIds.attack)  / 1000, // ms → s
+    release:    num(_customSliderIds.release) / 1000, // ms → s
+    knee:       num(_customSliderIds.knee),
+    makeupDb:   num(_customSliderIds.makeup),
+  };
+}
+// Wire a single 'input' handler per slider so dragging updates DSP in
+// real time. Also re-renders the readout label next to the slider.
+Object.keys(_customSliderIds).forEach((key) => {
+  const id = _customSliderIds[key];
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('input', () => {
+    pttTxEqState = {
+      enabled: vfoTxEqEnabled ? vfoTxEqEnabled.checked : false,
+      preset:  vfoTxEqPreset ? vfoTxEqPreset.value : 'custom',
+      customParams: _readCustomSliders(),
+    };
+    // Update the slider's value label without re-hydrating the whole
+    // panel (that would yank the slider out from under the user's
+    // drag).
+    const lbl = document.getElementById(id + '-val');
+    if (lbl) {
+      const unit = (key === 'attack' || key === 'release') ? ' ms'
+                 : (key === 'ratio') ? ':1' : ' dB';
+      lbl.textContent = el.value + unit;
+    }
+    _rewireVfoTxEqLive();
+    window.api.setTxEq(pttTxEqState);
+  });
+});
+
+// --- VU meter ---
+function _updateVfoTxEqMeter() {
+  if (!pttPreTap || !pttPostTap) return;
+  const meterEl = document.getElementById('vfo-tx-eq-meter');
+  const preBar  = document.getElementById('vfo-tx-eq-pre-bar');
+  const postBar = document.getElementById('vfo-tx-eq-post-bar');
+  if (!meterEl || !preBar || !postBar) return;
+  // Show meter while EQ is enabled. Hidden state is set in CSS.
+  meterEl.style.display = pttTxEqState.enabled ? 'flex' : 'none';
+  if (!pttTxEqState.enabled) return;
+  const buf = new Float32Array(pttPreTap.fftSize);
+  let prePeak = 0, postPeak = 0;
+  pttPreTap.getFloatTimeDomainData(buf);
+  for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > prePeak) prePeak = v; }
+  pttPostTap.getFloatTimeDomainData(buf);
+  for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > postPeak) postPeak = v; }
+  preBar.style.width  = Math.min(100, prePeak * 100).toFixed(0) + '%';
+  postBar.style.width = Math.min(100, postPeak * 100).toFixed(0) + '%';
+}
+
+// --- "Save as rig default" button ---
+const vfoTxEqRigDefaultBtn = document.getElementById('vfo-tx-eq-rig-default-btn');
+if (vfoTxEqRigDefaultBtn) {
+  vfoTxEqRigDefaultBtn.addEventListener('click', async () => {
+    // Mark the currently-active rig's profile so it auto-restores this
+    // EQ state every time the user switches to it. main owns the rigs
+    // array; just send the current state and have main decide which
+    // rig is active.
+    try {
+      await window.api.saveTxEqRigDefault(pttTxEqState);
+      vfoTxEqRigDefaultBtn.textContent = 'Saved ✓';
+      setTimeout(() => { vfoTxEqRigDefaultBtn.textContent = 'Save as rig default'; }, 1500);
+    } catch (e) {
+      console.warn('[VFO] saveTxEqRigDefault failed:', e && e.message);
+    }
+  });
+}
+// Push from main — initial state on did-finish-load, and any change
+// from Settings dialog / ECHOCAT iOS / etc.
+if (window.api.onTxEqUpdate) {
+  window.api.onTxEqUpdate((eq) => {
+    if (!eq) return;
+    const next = {
+      enabled: !!eq.enabled,
+      preset:  eq.preset || 'ragchew',
+      customParams: eq.customParams || pttTxEqState.customParams || null,
+    };
+    const changed = next.enabled !== pttTxEqState.enabled
+                 || next.preset !== pttTxEqState.preset
+                 || JSON.stringify(next.customParams) !== JSON.stringify(pttTxEqState.customParams);
+    pttTxEqState = next;
+    if (vfoTxEqEnabled && vfoTxEqEnabled.checked !== pttTxEqState.enabled) {
+      vfoTxEqEnabled.checked = pttTxEqState.enabled;
+    }
+    if (vfoTxEqPreset && vfoTxEqPreset.value !== pttTxEqState.preset) {
+      vfoTxEqPreset.value = pttTxEqState.preset;
+    }
+    applyVfoTxEqUiState();
+    _toggleVfoTxEqCustomPanel();
+    _hydrateCustomSliders();
+    // Apply live if PTT is currently held (e.g. iOS user flips preset
+    // while desktop op is transmitting).
+    if (changed) _rewireVfoTxEqLive();
+  });
 }
 
 pttBtn.addEventListener('mousedown', (e) => { e.preventDefault(); pttStart(); });
@@ -1480,10 +1997,14 @@ window.api.onTxState((state) => {
   if (state) {
     pttBtn.classList.add('active');
     pttBtn.textContent = 'TX';
+    // VK3AWA: cut SDR audio while transmitting so the user doesn't hear
+    // their own TX through the remote receiver.
+    if (kiwiGainNode) kiwiGainNode.gain.value = 0;
   } else {
     pttBtn.classList.remove('active');
     pttBtn.textContent = 'PTT';
     pttDown = false;
+    if (kiwiGainNode) kiwiGainNode.gain.value = kiwiVolume;
   }
 });
 
@@ -1563,6 +2084,26 @@ async function loadVoiceMacros() {
 }
 
 async function playVoiceMacro(idx, btn, outputDeviceId) {
+  // Pre-flight: voice macros need (a) a voice-capable mode and (b) audio
+  // routed to the radio's TX path. Without either, PTT keys but nothing
+  // goes on-air — exactly what K0OTC reported (FLEX 8600 in CW: TX bit
+  // flips, log shows no CW key activity, voice never reaches the radio).
+  const m = (currentMode || '').toUpperCase();
+  const voiceOk = !m || m === 'USB' || m === 'LSB' || m === 'SSB' || m === 'FM' || m === 'AM' ||
+    m.includes('DIG') || m.includes('PKT') || m.includes('DATA') || m.includes('FREEDV');
+  if (!voiceOk) {
+    alert('Voice macros need a voice-capable mode (USB/LSB/AM/FM or a DATA/DIGI mode). ' +
+      'The radio is currently in ' + currentMode + ' — keying PTT in CW will put the radio in TX, ' +
+      'but no audio reaches the air. Switch to a voice mode and try again.');
+    return;
+  }
+  if (!outputDeviceId) {
+    const ok = confirm('Voice macros play audio through the system audio output and need that ' +
+      'output routed to the radio (FLEX DAX-IN, a virtual audio cable, etc.). No output device is ' +
+      'currently selected in Settings → Remote Audio Output, so the macro will play through your ' +
+      'default speakers and not reach the radio.\n\nPlay anyway?');
+    if (!ok) return;
+  }
   stopVoicePlayback();
   const base64 = await window.api.voiceMacroLoad(idx);
   if (!base64) return;
@@ -1581,6 +2122,7 @@ async function playVoiceMacro(idx, btn, outputDeviceId) {
     voicePlaybackSource = voicePlaybackCtx.createBufferSource();
     voicePlaybackSource.buffer = audioBuffer;
     voicePlaybackSource.connect(voicePlaybackCtx.destination);
+    attachTxMeter(voicePlaybackCtx, voicePlaybackSource);
     window.api.voiceMacroPtt(true);
     voicePlaybackSource.start(0);
     voicePlaybackSource.onended = () => stopVoicePlayback();
@@ -1593,6 +2135,7 @@ function stopVoicePlayback() {
   window.api.voiceMacroPtt(false);
   voicePlayingIdx = -1;
   document.querySelectorAll('.voice-macro-btn.active').forEach(b => b.classList.remove('active'));
+  releaseTxMeter();
 }
 
 loadVoiceMacros().catch(e => console.error('[VFO] loadVoiceMacros error:', e));
@@ -1657,11 +2200,32 @@ let audioMonitorStream = null;
 let audioMonitorGain = null;
 let audioMonitorActive = false;
 let audioMonitorMuted = false;
+let audioMonitorDirect = false;   // true = playing the SmartSDR Direct VITA-49 stream
+let audioMonitorNextPlay = 0;     // AudioContext play cursor for direct-mode packets
+// Radio audio monitor volume (0–1.5). Drives the monitor's GainNode so the
+// user can throttle click-to-listen audio without touching the PC's master
+// volume. Persisted as a 0–150 percentage.
+let monitorVolume = (parseInt(localStorage.getItem('vfoMonitorVolume') || '100', 10) || 100) / 100;
 
 async function startAudioMonitor() {
   if (audioMonitorCtx) return;
   try {
     const s = await window.api.getSettings();
+    if (s.audioSource === 'smartsdr') {
+      // SmartSDR Direct: the Windows DAX RX device is silent (no DAX program
+      // is running), so capturing it would give nothing. Play the VITA-49
+      // audio frames POTACAT receives directly instead — see onSmartSdrAudio.
+      audioMonitorDirect = true;
+      audioMonitorCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioMonitorCtx.state === 'suspended') await audioMonitorCtx.resume();
+      audioMonitorGain = audioMonitorCtx.createGain();
+      audioMonitorGain.gain.value = (audioMonitorMuted || kiwiConnected) ? 0 : monitorVolume;
+      audioMonitorGain.connect(audioMonitorCtx.destination);
+      audioMonitorNextPlay = 0;
+      audioMonitorActive = true;
+      updateAudioBtn();
+      return;
+    }
     const constraints = {
       channelCount: 1,
       echoCancellation: false,
@@ -1674,7 +2238,7 @@ async function startAudioMonitor() {
     if (audioMonitorCtx.state === 'suspended') await audioMonitorCtx.resume();
     const source = audioMonitorCtx.createMediaStreamSource(audioMonitorStream);
     audioMonitorGain = audioMonitorCtx.createGain();
-    audioMonitorGain.gain.value = audioMonitorMuted ? 0 : 1;
+    audioMonitorGain.gain.value = audioMonitorMuted ? 0 : monitorVolume;
     source.connect(audioMonitorGain);
     audioMonitorGain.connect(audioMonitorCtx.destination);
     audioMonitorActive = true;
@@ -1691,6 +2255,7 @@ function stopAudioMonitor() {
   if (audioMonitorCtx) { audioMonitorCtx.close().catch(() => {}); audioMonitorCtx = null; }
   audioMonitorGain = null;
   audioMonitorActive = false;
+  audioMonitorDirect = false;
   updateAudioBtn();
 }
 
@@ -1722,7 +2287,7 @@ audioBtn.addEventListener('click', async () => {
   } else {
     // Third click: unmute (but keep muted if SDR is active)
     audioMonitorMuted = false;
-    if (audioMonitorGain) audioMonitorGain.gain.value = kiwiConnected ? 0 : 1;
+    if (audioMonitorGain) audioMonitorGain.gain.value = kiwiConnected ? 0 : monitorVolume;
     updateAudioBtn();
   }
 });
@@ -1734,6 +2299,49 @@ audioBtn.addEventListener('contextmenu', (e) => {
   audioMonitorMuted = false;
 });
 
+// SmartSDR Direct RX audio — play the VITA-49 frames POTACAT receives, but
+// only while the monitor is on AND we're in direct mode. Mirrors the KiwiSDR
+// player: schedule packets back-to-back with a play cursor, snapping the
+// cursor back if a burst pushes it more than 500 ms ahead of now.
+window.api.onSmartSdrAudio((d) => {
+  if (!audioMonitorActive || !audioMonitorDirect || !audioMonitorCtx) return;
+  try {
+    const sr = d.sampleRate || 24000;
+    const pcm = (d.pcm instanceof Float32Array) ? d.pcm : new Float32Array(d.pcm);
+    if (!pcm.length) return;
+    const buf = audioMonitorCtx.createBuffer(1, pcm.length, sr);
+    buf.getChannelData(0).set(pcm);
+    const src = audioMonitorCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(audioMonitorGain);
+    const now = audioMonitorCtx.currentTime;
+    if (audioMonitorNextPlay < now || audioMonitorNextPlay > now + 0.5) audioMonitorNextPlay = now;
+    src.start(audioMonitorNextPlay);
+    audioMonitorNextPlay += pcm.length / sr;
+  } catch {}
+});
+
+// VOL slider — drives the monitor GainNode that every audio packet passes
+// through, so the user throttles click-to-listen audio without touching the
+// PC master volume. Persisted; applied live while the monitor is running.
+(function () {
+  const slider = document.getElementById('vol-slider');
+  const label = document.getElementById('vol-text');
+  if (!slider || !label) return;
+  const pct = Math.round(monitorVolume * 100);
+  slider.value = pct;
+  label.textContent = pct + '%';
+  slider.addEventListener('input', () => {
+    const p = parseInt(slider.value, 10) || 0;
+    label.textContent = p + '%';
+    monitorVolume = p / 100;
+    localStorage.setItem('vfoMonitorVolume', String(p));
+    if (audioMonitorGain && audioMonitorActive && !audioMonitorMuted && !kiwiConnected) {
+      audioMonitorGain.gain.value = monitorVolume;
+    }
+  });
+})();
+
 // --- Theme ---
 window.api.onTheme((theme) => {
   document.documentElement.setAttribute('data-theme', theme);
@@ -1742,7 +2350,8 @@ window.api.onTheme((theme) => {
 // --- Operator info (tuned spot) ---
 const opInfoEl = document.getElementById('op-info');
 
-window.api.onTunedSpot((spot) => {
+let _lastOpsPayload = null;
+function renderOpInfo(spot) {
   // Support new { ops: [...] } format and legacy single-spot format
   const ops = spot && spot.ops ? spot.ops : (spot && spot.callsign ? [spot] : []);
   if (!ops.length) {
@@ -1760,17 +2369,44 @@ window.api.onTunedSpot((spot) => {
   if (n === 1) {
     // Single operator: full detail with optional photo
     const op = ops[0];
-    if (vfoWidgets['op-photo'] && op.image) {
-      html += '<img class="op-photo" src="' + esc(op.image) + '" onerror="this.style.display=\'none\'">';
+    if (op.source === 'net') {
+      // HF Net — render as net card: net name + HF NET badge + band/mode/status
+      html += '<span class="op-net-name">' + esc(op.callsign) + '</span>';
+      html += '<span class="op-net-badge">HF NET</span>';
+      const netDetail = [op.band, op.mode].filter(Boolean).join(' \u00b7 ');
+      if (netDetail) html += '<span class="op-detail">' + esc(netDetail) + '</span>';
+      if (op.comments) html += '<span class="op-detail">' + esc(op.comments) + '</span>';
+    } else {
+      if (vfoWidgets['op-photo'] && op.image) {
+        html += '<img class="op-photo" src="' + esc(op.image) + '" onerror="this.style.display=\'none\'">';
+      }
+      html += '<span class="op-call">' + esc(op.callsign) + '</span>';
+      if (op.isDupe) {
+        // POTA dupe in this activation today — show a red DUPE chip next to
+        // the callsign so the activator catches it before keying. Tooltip
+        // surfaces the previous QSO's freq/mode/time.
+        const d = op.dupeDetail || {};
+        const ts = d.when ? new Date(d.when) : null;
+        const hhmm = ts ? String(ts.getUTCHours()).padStart(2,'0') + ':' + String(ts.getUTCMinutes()).padStart(2,'0') : '';
+        const fMHz = d.freq ? (parseFloat(d.freq) / 1000).toFixed(3) : '';
+        const detail = [hhmm && (hhmm + ' UTC'), fMHz && (fMHz + ' MHz'), d.mode].filter(Boolean).join(' · ');
+        html += '<span class="op-dupe" title="' + esc(detail ? 'Already worked: ' + detail : 'Already worked this activation today') + '">DUPE</span>';
+      }
+      if (op.displayName) html += '<span class="op-detail">' + esc(op.displayName) + '</span>';
+      const locParts = [];
+      if (op.country) locParts.push(op.country === 'United States' ? 'USA' : op.country);
+      if (op.grid) locParts.push(op.grid);
+      if (locParts.length) html += '<span class="op-detail">' + esc(locParts.join(' / ')) + '</span>';
+      if (op.reference) html += '<span class="op-ref">' + esc(op.reference) + '</span>';
+      if (op.parkName) html += '<span class="op-detail">' + esc(op.parkName) + '</span>';
+      // Beam heading — opt-in via Settings → Widgets → Beam Heading. Underneath
+      // the park name per KM4CFT request. Padded to 3 digits for visual stability
+      // when the radio's panning across an arc (e.g. "Beam: 042°" not "42°").
+      if (vfoWidgets.bearing && typeof op.bearing === 'number' && isFinite(op.bearing)) {
+        const bDeg = ((Math.round(op.bearing) % 360) + 360) % 360;
+        html += '<span class="op-detail">Beam: ' + String(bDeg).padStart(3, '0') + '°</span>';
+      }
     }
-    html += '<span class="op-call">' + esc(op.callsign) + '</span>';
-    if (op.displayName) html += '<span class="op-detail">' + esc(op.displayName) + '</span>';
-    const locParts = [];
-    if (op.country) locParts.push(op.country === 'United States' ? 'USA' : op.country);
-    if (op.grid) locParts.push(op.grid);
-    if (locParts.length) html += '<span class="op-detail">' + esc(locParts.join(' / ')) + '</span>';
-    if (op.reference) html += '<span class="op-ref">' + esc(op.reference) + '</span>';
-    if (op.parkName) html += '<span class="op-detail">' + esc(op.parkName) + '</span>';
   } else if (n <= 3) {
     // 2-3 ops: one line per op — callsign + name
     for (const op of ops) {
@@ -1791,9 +2427,13 @@ window.api.onTunedSpot((spot) => {
   // Use first op's WPM for CW sync
   cwSpotWpmVal = ops[0].wpm || null;
   updateCwSyncBtn();
+}
+window.api.onTunedSpot((spot) => {
+  _lastOpsPayload = spot;
+  renderOpInfo(spot);
 });
 
-// --- WebSDR (KiwiSDR) ---
+// --- WebSDR ---
 const kiwiBtnRow = document.getElementById('kiwi-btn-row');
 const wKiwiCb = document.getElementById('w-kiwi');
 const kiwiConfig = document.getElementById('kiwi-config');
@@ -1802,6 +2442,9 @@ let kiwiEnabled = false;
 let kiwiConnected = false;
 let kiwiConnectedHost = '';
 let kiwiAudioCtx = null;
+let kiwiGainNode = null;
+let kiwiNextPlayTime = 0; // running cursor so packets play back-to-back instead of all at currentTime
+let kiwiVolume = 0.8; // 0..1.5; loaded from localStorage below
 let kiwiStations = []; // [{label, host, port}]
 
 function kiwiCleanHost(h) { return (h || '').replace(/^https?:\/\//, '').replace(/\/+$/, ''); }
@@ -1876,29 +2519,70 @@ wKiwiCb.addEventListener('change', async () => {
 window.api.onKiwiStatus((s) => {
   kiwiConnected = s.connected;
   if (s.host) kiwiConnectedHost = s.host;
-  if (!s.connected) kiwiConnectedHost = '';
+  if (!s.connected) { kiwiConnectedHost = ''; kiwiNextPlayTime = 0; }
   updateKiwiButtonStates();
   document.getElementById('kiwi-rx-badge').style.display = s.connected ? '' : 'none';
+  document.getElementById('kiwi-volume-row').style.display = s.connected ? 'flex' : 'none';
   // Mute local radio audio monitor when SDR active, restore when off
   if (s.connected) {
     if (audioMonitorGain) audioMonitorGain.gain.value = 0;
   } else {
-    if (audioMonitorGain && !audioMonitorMuted) audioMonitorGain.gain.value = 1;
+    if (audioMonitorGain && !audioMonitorMuted) audioMonitorGain.gain.value = monitorVolume;
   }
 });
 
 window.api.onKiwiAudio((d) => {
   if (!kiwiConnected) return;
   try {
-    if (!kiwiAudioCtx) kiwiAudioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: d.sampleRate || 12000 });
-    const buf = kiwiAudioCtx.createBuffer(1, d.pcm.length, d.sampleRate || 12000);
-    buf.getChannelData(0).set(new Float32Array(d.pcm));
+    // Default-rate AudioContext, buffer at the source rate — let the browser
+    // resample on the output side. Forcing a 12 kHz context made packets
+    // render at lower output quality and was unreliable across browsers.
+    if (!kiwiAudioCtx) {
+      kiwiAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      kiwiGainNode = kiwiAudioCtx.createGain();
+      kiwiGainNode.gain.value = kiwiVolume;
+      kiwiGainNode.connect(kiwiAudioCtx.destination);
+    }
+    const sr = d.sampleRate || 12000;
+    const pcm = new Float32Array(d.pcm);
+    const buf = kiwiAudioCtx.createBuffer(1, pcm.length, sr);
+    buf.getChannelData(0).set(pcm);
     const src = kiwiAudioCtx.createBufferSource();
     src.buffer = buf;
-    src.connect(kiwiAudioCtx.destination);
-    src.start();
+    src.connect(kiwiGainNode);
+    // Schedule packets back-to-back. Without this each src.start() runs at
+    // currentTime, so consecutive packets overlap or leave gaps depending on
+    // jitter — which sounds like garbled audio with clicks.
+    // Cap the cursor at 500 ms ahead of now: a network burst can deliver a
+    // backlog that pushes kiwiNextPlayTime seconds into the future, which
+    // would make a QSY take that many seconds to be heard. If the cursor
+    // drifts beyond the cap, snap it back to now — the user gets a tiny
+    // glitch instead of multi-second latency.
+    const now = kiwiAudioCtx.currentTime;
+    if (kiwiNextPlayTime < now || kiwiNextPlayTime > now + 0.5) kiwiNextPlayTime = now;
+    src.start(kiwiNextPlayTime);
+    kiwiNextPlayTime += pcm.length / sr;
   } catch {}
 });
+
+// Volume slider — wired to the persistent GainNode that sits between every
+// audio packet and the output. Persisted so the next connect doesn't blast.
+(function () {
+  const slider = document.getElementById('kiwi-volume');
+  const label = document.getElementById('kiwi-volume-val');
+  if (!slider) return;
+  const saved = parseInt(localStorage.getItem('kiwiVolume') || '80', 10);
+  slider.value = saved;
+  label.textContent = saved + '%';
+  kiwiVolume = saved / 100;
+  slider.addEventListener('input', () => {
+    const pct = parseInt(slider.value, 10);
+    label.textContent = pct + '%';
+    kiwiVolume = pct / 100;
+    localStorage.setItem('kiwiVolume', String(pct));
+    if (kiwiGainNode) kiwiGainNode.gain.value = kiwiVolume;
+  });
+})();
 
 // Load saved settings
 (async () => {

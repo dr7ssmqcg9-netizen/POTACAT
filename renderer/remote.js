@@ -1,7 +1,138 @@
 // ECHOCAT — Phone-side client
 // Runs in Safari/Chrome, no Electron dependencies
+
+// Top-level error trap — paints any uncaught error or rejected promise
+// onto the page in a fixed banner so users don't need DevTools to
+// diagnose a broken renderer (KK4DF / KM4CFT / "table won't load"
+// reports on v1.5.7 came in with no actionable info because the IIFE
+// threw silently and the page rendered partially).
+//
+// Banner contains a selectable <pre> + a "Copy" button so users on
+// phones can ship the stack to support without retyping it.
+(function installErrorBanner() {
+  function buildBanner() {
+    const el = document.createElement('div');
+    el.id = 'echocat-fatal-banner';
+    el.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:99999;background:#e94560;color:#fff;padding:8px 12px;font:12px/1.4 monospace;max-height:50vh;overflow:auto;border-bottom:2px solid #fff;';
+
+    const header = document.createElement('div');
+    header.style.cssText = 'display:flex;align-items:center;gap:8px;margin-bottom:6px;';
+
+    const title = document.createElement('span');
+    title.textContent = 'ECHOCAT JS error';
+    title.style.cssText = 'font-weight:bold;flex:1;';
+    header.appendChild(title);
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.textContent = 'Copy';
+    copyBtn.style.cssText = 'background:#fff;color:#e94560;border:0;padding:4px 10px;border-radius:3px;font:bold 11px monospace;cursor:pointer;flex-shrink:0;';
+    copyBtn.addEventListener('click', () => {
+      const txt = pre.textContent || '';
+      const done = () => {
+        const old = copyBtn.textContent;
+        copyBtn.textContent = 'Copied';
+        setTimeout(() => { copyBtn.textContent = old; }, 1500);
+      };
+      // Modern path. Fall back to a hidden textarea + execCommand for
+      // browsers / contexts where clipboard.writeText isn't available
+      // (older Safari, non-HTTPS pages, etc.).
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(txt).then(done, () => fallback(txt, done));
+      } else {
+        fallback(txt, done);
+      }
+    });
+    header.appendChild(copyBtn);
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Reload';
+    closeBtn.style.cssText = 'background:#fff;color:#e94560;border:0;padding:4px 10px;border-radius:3px;font:bold 11px monospace;cursor:pointer;flex-shrink:0;';
+    closeBtn.addEventListener('click', () => location.reload());
+    header.appendChild(closeBtn);
+
+    el.appendChild(header);
+
+    const pre = document.createElement('pre');
+    pre.style.cssText = 'margin:0;white-space:pre-wrap;word-break:break-word;user-select:text;-webkit-user-select:text;cursor:text;';
+    el.appendChild(pre);
+
+    const footer = document.createElement('div');
+    footer.style.cssText = 'margin-top:6px;font-size:11px;opacity:0.85;';
+    footer.textContent = 'Tap Copy and email to casey@potacat.com, then Reload.';
+    el.appendChild(footer);
+
+    return { el, pre };
+  }
+
+  function fallback(txt, done) {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = txt;
+      ta.style.cssText = 'position:fixed;top:-9999px;left:0;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      if (ok && done) done();
+    } catch { /* nothing more we can do */ }
+  }
+
+  let cached = null;
+  function show(msg, src) {
+    try {
+      if (!cached) {
+        cached = buildBanner();
+        const append = () => { if (cached && document.body) document.body.appendChild(cached.el); };
+        if (document.body) append();
+        else document.addEventListener('DOMContentLoaded', append);
+      }
+      cached.pre.textContent = `${src}\n\n${msg}`;
+    } catch (_) { /* don't recurse */ }
+  }
+
+  window.addEventListener('error', (e) => {
+    // Suppress Safari's "Script error." cross-origin mask. When an async
+    // error fires from a script Safari can't fully introspect (CORS-less
+    // resource, certain ITP states, transient cert-pinning hiccup) the
+    // browser reports `message="Script error."` with empty filename and
+    // empty lineno — no stack, no source, no actionable info. The
+    // banner ends up showing ":?" / "Script error." which confuses
+    // users (cssta@cmox.co 2026-05-05: iOS Safari at the login screen,
+    // Reload clears it). Drop it on the floor; the next reload runs
+    // clean. Real same-origin errors come through with a stack and
+    // useful filename so they still surface.
+    const filename = e.filename || '';
+    const msg = e.message || '';
+    if (!filename && !e.lineno && msg === 'Script error.') return;
+    show((e.error && (e.error.stack || e.error.message)) || msg || 'unknown',
+         filename + ':' + (e.lineno || '?'));
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason || {};
+    show(r.stack || r.message || String(r), 'unhandledrejection');
+  });
+})();
+
 (function () {
   'use strict';
+
+  // --- Popout mode ---
+  // A popout window opens via /?view=<tabname>. It shares the main tab's WebSocket
+  // state by listening to BroadcastChannel('echocat') instead of authenticating its
+  // own WS. User actions (e.g. click-to-tune on the map) are posted back to main
+  // as { kind: 'forward', message: {...} } and main forwards them to the server.
+  const _popoutParams = new URLSearchParams(location.search);
+  const popoutView = _popoutParams.get('view');
+  const isPopout = !!popoutView;
+  if (isPopout) {
+    document.body.classList.add('popout-mode');
+    if (popoutView) document.body.classList.add('popout-mode-' + popoutView);
+  }
+  let bc = null;
+  const _popoutClientId = Math.random().toString(36).slice(2, 10);
 
   // --- State ---
   let ws = null;
@@ -39,6 +170,45 @@
   let scanDwell = 7;
   var scanSkipped = new Set();
   var scanForceUnskipped = new Set();
+
+  // Hidden-by-band (CALLSIGN -> Set of band labels). Clicking the row Hide
+  // button adds the spot's band; spots on that band for that callsign are
+  // filtered out of the list until they reappear on a different band.
+  // Persisted so refreshes don't surface the same repeat-callers again.
+  const ECHO_HIDDEN_KEY = 'echocat-hidden-bands';
+  var hiddenByBand = {};
+  try {
+    const raw = JSON.parse(localStorage.getItem(ECHO_HIDDEN_KEY) || '{}');
+    for (const k of Object.keys(raw)) {
+      if (Array.isArray(raw[k])) hiddenByBand[k] = new Set(raw[k]);
+    }
+  } catch { hiddenByBand = {}; }
+  function saveHiddenByBand() {
+    const out = {};
+    for (const k of Object.keys(hiddenByBand)) {
+      if (hiddenByBand[k].size > 0) out[k] = Array.from(hiddenByBand[k]);
+    }
+    try { localStorage.setItem(ECHO_HIDDEN_KEY, JSON.stringify(out)); } catch {}
+  }
+  function isCallBandHidden(call, band) {
+    if (!call || !band) return false;
+    const set = hiddenByBand[call.toUpperCase()];
+    return !!(set && set.has(band));
+  }
+  function toggleCallBandHidden(call, band) {
+    if (!call || !band) return false;
+    const key = call.toUpperCase();
+    if (!hiddenByBand[key]) hiddenByBand[key] = new Set();
+    if (hiddenByBand[key].has(band)) {
+      hiddenByBand[key].delete(band);
+      if (hiddenByBand[key].size === 0) delete hiddenByBand[key];
+      saveHiddenByBand();
+      return false;
+    }
+    hiddenByBand[key].add(band);
+    saveHiddenByBand();
+    return true;
+  }
 
   // Refresh rate
   let refreshInterval = 30;
@@ -92,6 +262,18 @@
   const dirSearch = document.getElementById('dir-search');
   const sortSelect = document.getElementById('sort-select');
   const spotMapEl = document.getElementById('spot-map');
+  const mapPopoutBtn = document.getElementById('map-popout-btn');
+  if (mapPopoutBtn) {
+    mapPopoutBtn.addEventListener('click', () => {
+      // Shared window name makes a second click focus the existing popout rather than duplicate it
+      const popup = window.open('/?view=map', 'echocat-map', 'width=900,height=700,resizable=yes');
+      // Switch main tab to Spots so the user isn't looking at two maps
+      if (popup) {
+        try { switchTab('spots'); } catch {}
+        try { popup.focus(); } catch {}
+      }
+    });
+  }
   const dialPad = document.getElementById('dial-pad');
   const dialPadBackdrop = document.getElementById('dial-pad-backdrop');
   const dpFreq = document.getElementById('dp-freq');
@@ -108,6 +290,16 @@
   let spotMapLayer = null;
   let spotTuneArcLayer = null;
   let spotMapHasFit = false;
+  // Callsign whose map-marker popup should stay open across re-renders. Cleared
+  // when the user clicks empty map area or clicks a different spot. Null means
+  // "no sticky popup".
+  let _openPopupCall = null;
+  // Differential marker cache for renderMapSpots — lets us update spots without
+  // clearLayers/re-add (which would destroy any open popup and flicker the map).
+  // Keys: "<callsign>|<frequency>". Also tracks the home-QTH marker separately.
+  const _mapMarkers = {};
+  let _mapHomeMarker = null;
+  let _mapHomeGrid = null;
   let currentFreqKhz = 0;
   let currentMode = '';
   let tunedFreqKhz = '';
@@ -126,16 +318,63 @@
     src: colPrefs.src === true,   // off by default — source (POTA/SOTA/DXC)
     skip: colPrefs.skip !== false,
     log: colPrefs.log !== false,
+    hide: colPrefs.hide !== false,
   };
   // Column ordering — array of column keys in display order
-  var defaultColOrder = ['freq', 'mode', 'band', 'dist', 'ref', 'name', 'region', 'src', 'age', 'skip', 'log'];
+  var defaultColOrder = ['freq', 'mode', 'band', 'dist', 'ref', 'name', 'region', 'src', 'age', 'skip', 'hide', 'log'];
   var colOrder = colPrefs.order && Array.isArray(colPrefs.order) ? colPrefs.order : defaultColOrder.slice();
   // Ensure any new columns are present in colOrder
   for (var k of defaultColOrder) { if (colOrder.indexOf(k) === -1) colOrder.push(k); }
   function saveColPrefs() { localStorage.setItem('echocat-spot-cols', JSON.stringify({ ...colShow, order: colOrder })); }
   let tunedCallsign = '';
   let tunedOpName = '';
-  var qrzNameCache = {}; // callsign → first name / nickname from QRZ
+  let tunedCountry = '';
+  let tunedRef = '';
+  let tunedSig = '';
+  let tunedBearing = null; // degrees, computed by main from grid → grid haversine
+  let showVfoBearing = localStorage.getItem('echocat-show-vfo-bearing') === 'true';
+  let tunedDupe = null; // {callsign, timeUtc, freqKhz, mode} when current tune matches a session contact
+
+  // Phone-side POTA dupe check — same call + same band + same mode anywhere
+  // in the current activation's sessionContacts. The session resets when an
+  // activation starts/stops on the desktop, so "today UTC" is implicit; we
+  // compare on call+band+mode only. Mirrors the desktop's isActivatorDupe.
+  function findEchoSessionDupe(call, freqKhz, mode) {
+    if (!call || !sessionContacts || !sessionContacts.length) return null;
+    const upper = String(call).toUpperCase().trim();
+    if (!upper) return null;
+    const norm = (x) => {
+      const u = (x || '').toUpperCase();
+      if (u === 'USB' || u === 'LSB') return 'SSB';
+      return u;
+    };
+    const targetMode = norm(mode);
+    const targetBand = freqKhz ? freqToBandLocal(parseFloat(freqKhz)) : null;
+    for (const c of sessionContacts) {
+      if (!c.callsign || c.callsign.toUpperCase() !== upper) continue;
+      if (targetMode && c.mode && norm(c.mode) !== targetMode) continue;
+      if (targetBand && c.band && c.band !== targetBand) continue;
+      return c;
+    }
+    return null;
+  }
+  function freqToBandLocal(khz) {
+    if (khz >= 1800 && khz <= 2000) return '160m';
+    if (khz >= 3500 && khz <= 4000) return '80m';
+    if (khz >= 5330 && khz <= 5410) return '60m';
+    if (khz >= 7000 && khz <= 7300) return '40m';
+    if (khz >= 10100 && khz <= 10150) return '30m';
+    if (khz >= 14000 && khz <= 14350) return '20m';
+    if (khz >= 18068 && khz <= 18168) return '17m';
+    if (khz >= 21000 && khz <= 21450) return '15m';
+    if (khz >= 24890 && khz <= 24990) return '12m';
+    if (khz >= 28000 && khz <= 29700) return '10m';
+    if (khz >= 50000 && khz <= 54000) return '6m';
+    return null;
+  }
+  // VFO Lock — mirrors desktop _vfoLocked, synced via WS.
+  let vfoLocked = false;
+  var qrzNameCache = {}; // callsign -> first name / nickname from QRZ
   let tunedState = '';
   let currentNb = false;
   let currentAtu = false;
@@ -191,7 +430,7 @@
   let searchDebounce = null;
   let workedParksSet = new Set();  // park refs from CSV for new-to-me filter
   let showNewOnly = false;
-  let workedQsos = new Map();     // callsign → [{date, ref, band, mode}]
+  let workedQsos = new Map();     // callsign -> [{date, ref, band, mode}]
   let hideWorked = false;
   let clusterConnected = false;
   let myCallsign = '';
@@ -275,6 +514,34 @@
   const ltRespotLabel = document.getElementById('lt-respot-label');
   const ltRespotCommentWrap = document.getElementById('lt-respot-comment-wrap');
   const ltRespotComment = document.getElementById('lt-respot-comment');
+
+  // Persistent custom respot text — survives between contacts (KE4WLE bug).
+  // Two slots: one for OTA respots (POTA/WWFF/LLOTA share the same template)
+  // and one for DX-cluster spots. Saved as raw text WITH placeholders intact
+  // so {rst}/{QTH}/{mycallsign} stay dynamic on each render.
+  const respotPersist = {
+    get(isDxc) {
+      try {
+        const v = localStorage.getItem(isDxc ? 'echocat-respot-dxc' : 'echocat-respot-ota');
+        return v != null ? v : null;
+      } catch { return null; }
+    },
+    set(isDxc, text) {
+      try { localStorage.setItem(isDxc ? 'echocat-respot-dxc' : 'echocat-respot-ota', text); } catch {}
+    },
+  };
+  // Save user edits as soon as they leave the field (one-time blur is enough —
+  // input event would write on every keystroke). Safe even when the wrap is
+  // hidden because the listener is bound once and fields are stable elements.
+  function bindRespotPersist(el) {
+    if (!el) return;
+    el.addEventListener('change', () => {
+      const isDxc = el.dataset.dxc === '1';
+      respotPersist.set(isDxc, el.value);
+    });
+  }
+  bindRespotPersist(logRespotComment);
+  bindRespotPersist(ltRespotComment);
   const ltSave = document.getElementById('lt-save');
   const ltNotes = document.getElementById('lt-notes');
   const logNotes = document.getElementById('log-notes');
@@ -297,6 +564,12 @@
   let ft8TxSlot = 'auto';      // 'auto' | 'even' | 'odd'
   let ft8Transmitting = false;  // true when actively transmitting
   let ft8TxMsg = '';
+  // K3SBP 2026-05-03: when a cycle is spent transmitting, the engine's
+  // jtcat-decode for that cycle arrives with results=[] (you can't decode
+  // while you're transmitting), and the cycle's slot in the decode log
+  // ended up blank. Defer the TX row from tx-status to the cycle-decode
+  // handler so it lands AFTER the cycle separator instead of before.
+  let ft8PendingTxMsg = '';
   let ft8QsoState = null;       // {mode, call, grid, phase, txMsg, report, sentReport} or null
   let ft8CycleSlot = '--';
   let ft8CountdownTimer = null;
@@ -337,12 +610,37 @@
     });
   }
 
+  // SSTV DOM refs
+  var echoSettings = null; // full settings object — used for SSTV templates
+  const sstvView = document.getElementById('sstv-view');
+  const sstvCameraPreview = document.getElementById('sstv-camera-preview');
+  const sstvPhoneCompose = document.getElementById('sstv-phone-compose');
+  const sstvPhoneComposeCtx = sstvPhoneCompose ? sstvPhoneCompose.getContext('2d') : null;
+  const sstvPhoneGallery = document.getElementById('sstv-phone-gallery');
+  const sstvPhoneStatus = document.getElementById('sstv-phone-status');
+  let sstvCameraStream = null;
+  let sstvPhoneBg = null; // current background (canvas or video frame)
+  let sstvPhoneBgZoom = 1.0;    // zoom factor (1 = fit, >1 = zoomed in)
+  let sstvPhoneBgPanX = 0;      // pan offset in source image pixels
+  let sstvPhoneBgPanY = 0;
+  let sstvPhoneGalleryItems = [];
+  // PiP reply inset — draws the received image over the outgoing compose so
+  // the standard "reply with your image + their image overlaid" workflow
+  // works on the phone. See desktop sstv-popout.js for the matching feature.
+  let sstvPhoneReplyImage = null;              // HTMLImageElement or null
+  let sstvPhoneReplyInset = { x: -1, y: -1, scale: 0.28 }; // -1 = auto (bottom-right)
+
   // FT8 DOM refs
   const ft8View = document.getElementById('ft8-view');
   const ft8BandSelect = document.getElementById('ft8-band-select');
   const ft8ModeSelect = document.getElementById('ft8-mode-select');
   const ft8RxTxBadge = document.getElementById('ft8-rx-tx-badge');
-  const ft8CycleIndicator = document.getElementById('ft8-cycle-indicator');
+  // ft8-cycle-indicator was a separate "E"/"O" letter badge that was
+  // replaced by the ft8-cycle-bar progress strip — the element no longer
+  // exists in remote.html but the const + the textContent assignment in
+  // the jtcat-cycle handler below were left behind. Stale getElementById
+  // returns null, then setting textContent on null throws and kills the
+  // WS handler. Removed.
   const ft8Countdown = document.getElementById('ft8-countdown');
   const ft8SyncStatus = document.getElementById('ft8-sync-status');
   const ft8EraseBtn = document.getElementById('ft8-erase-btn');
@@ -463,6 +761,97 @@
   soThemeDark.addEventListener('click', () => applyTheme(false));
   soThemeLight.addEventListener('click', () => applyTheme(true));
 
+  // --- Split layout (iPad-sized screens: dock the VFO panel on a side) ---
+  // Modes: 'right' (default), 'left', 'off'. Only actually engages when the
+  // viewport is >= 1000px wide — below that the phone stacked layout is used
+  // regardless of the saved preference.
+  const SPLIT_MQ = window.matchMedia('(min-width: 1000px)');
+  const soLayoutLeft = document.getElementById('so-layout-left');
+  const soLayoutRight = document.getElementById('so-layout-right');
+  const soLayoutOff = document.getElementById('so-layout-off');
+  let splitMode = localStorage.getItem('echocat-split-layout') || 'right';
+  if (splitMode !== 'left' && splitMode !== 'right' && splitMode !== 'off') splitMode = 'right';
+
+  // Remember the original DOM parents/positions of elements we relocate into
+  // the VFO panel when docked, so we can restore them exactly when undocking.
+  const _relocHomes = { latency: null, gear: null };
+  function _captureReloc() {
+    const latency = document.getElementById('latency');
+    const gear = document.getElementById('rig-ctrl-toggle');
+    if (latency && latency.parentNode && !_relocHomes.latency) {
+      _relocHomes.latency = { parent: latency.parentNode, next: latency.nextSibling };
+    }
+    if (gear && gear.parentNode && !_relocHomes.gear) {
+      _relocHomes.gear = { parent: gear.parentNode, next: gear.nextSibling };
+    }
+  }
+
+  function applySplitLayout() {
+    const mainUI = document.getElementById('main-ui');
+    const fullview = document.getElementById('vfo-fullview');
+    const toggleBtn = document.getElementById('vfo-fullview-btn');
+    if (!mainUI || !fullview || !toggleBtn) return;
+    _captureReloc();
+
+    const wantDocked = (splitMode === 'left' || splitMode === 'right') && SPLIT_MQ.matches;
+    const wasDocked = fullview.classList.contains('vfo-docked');
+
+    if (wantDocked) {
+      mainUI.setAttribute('data-split', splitMode);
+      fullview.classList.add('vfo-docked');
+      // Force the fullview into "open" state so its render/draw loop runs.
+      if (fullview.classList.contains('hidden')) toggleBtn.click();
+
+      // Relocate latency into the dial wrap (top-right floater) and the gear
+      // button into the VFO header (right of the frequency display).
+      const latency = document.getElementById('latency');
+      const gear = document.getElementById('rig-ctrl-toggle');
+      const dialWrap = fullview.querySelector('.vf-dial-wrap');
+      const vfHeader = fullview.querySelector('.vf-header');
+      if (latency && dialWrap && latency.parentNode !== dialWrap) dialWrap.appendChild(latency);
+      if (gear && vfHeader && gear.parentNode !== vfHeader) vfHeader.appendChild(gear);
+    } else {
+      mainUI.removeAttribute('data-split');
+      fullview.classList.remove('vfo-docked');
+      // If we were the ones keeping it open (docked), close it now.
+      if (wasDocked && !fullview.classList.contains('hidden')) toggleBtn.click();
+
+      // Put latency and gear back where they started (insertBefore with a null
+      // next-sibling appends at end, matching the original tail position).
+      const latency = document.getElementById('latency');
+      const gear = document.getElementById('rig-ctrl-toggle');
+      if (latency && _relocHomes.latency && latency.parentNode !== _relocHomes.latency.parent) {
+        _relocHomes.latency.parent.insertBefore(latency, _relocHomes.latency.next);
+      }
+      if (gear && _relocHomes.gear && gear.parentNode !== _relocHomes.gear.parent) {
+        _relocHomes.gear.parent.insertBefore(gear, _relocHomes.gear.next);
+      }
+    }
+
+    if (soLayoutLeft)  soLayoutLeft.classList.toggle('active',  splitMode === 'left');
+    if (soLayoutRight) soLayoutRight.classList.toggle('active', splitMode === 'right');
+    if (soLayoutOff)   soLayoutOff.classList.toggle('active',   splitMode === 'off');
+  }
+
+  function setSplitLayout(mode) {
+    splitMode = mode;
+    try { localStorage.setItem('echocat-split-layout', mode); } catch {}
+    applySplitLayout();
+  }
+
+  if (soLayoutLeft)  soLayoutLeft.addEventListener('click',  () => setSplitLayout('left'));
+  if (soLayoutRight) soLayoutRight.addEventListener('click', () => setSplitLayout('right'));
+  if (soLayoutOff)   soLayoutOff.addEventListener('click',   () => setSplitLayout('off'));
+
+  // Re-evaluate when the viewport crosses the breakpoint (rotation, resize).
+  if (SPLIT_MQ.addEventListener) SPLIT_MQ.addEventListener('change', applySplitLayout);
+  else if (SPLIT_MQ.addListener) SPLIT_MQ.addListener(applySplitLayout);
+
+  // Apply once on load. The VFO IIFE runs later on auth-ok so we also
+  // re-apply there (see setupVfoFullview) to cover cold-load ordering.
+  applySplitLayout();
+  window.__echocatApplySplitLayout = applySplitLayout;
+
   // --- Connect ---
   var clubCallInput = document.getElementById('club-callsign');
   var clubPassInput = document.getElementById('club-password');
@@ -500,6 +889,72 @@
     if (e.key === 'Enter') connectBtn.click();
   });
 
+  // --- BroadcastChannel (main-window side) ---
+  // Opens a BC so any popout windows opened from this session can mirror state.
+  // Called after auth succeeds; safe to call multiple times (idempotent).
+  function setupMainBroadcastChannel() {
+    if (isPopout || bc) return;
+    try { bc = new BroadcastChannel('echocat'); } catch { return; }
+    bc.addEventListener('message', (ev) => {
+      const m = ev.data;
+      if (!m || !m.kind) return;
+      if (m.kind === 'hello') {
+        sendStateSnapshot();
+      } else if (m.kind === 'forward' && m.message) {
+        // Log forwards so issues (e.g. WS disconnected when a popout click arrives)
+        // are visible in DevTools.
+        const wsOpen = !!(ws && ws.readyState === WebSocket.OPEN);
+        console.log('[BC main] forward', m.message && m.message.type, 'wsOpen=', wsOpen, m.message);
+        if (wsOpen) {
+          try { ws.send(JSON.stringify(m.message)); } catch (err) { console.warn('[BC main] forward send failed', err); }
+        }
+      }
+    });
+  }
+
+  function sendStateSnapshot() {
+    if (!bc) return;
+    try {
+      bc.postMessage({
+        kind: 'state-snapshot',
+        spots: spots,
+        currentFreqKhz: currentFreqKhz,
+        mode: modeBadge ? modeBadge.textContent : '',
+        clubMember: clubMember,
+        phoneGrid: phoneGrid,
+        distUnit: distUnit,
+        online: !!(ws && ws.readyState === WebSocket.OPEN),
+      });
+    } catch {}
+  }
+
+  // Unified send helper — main mode sends over WS; popout mode forwards via BC.
+  function sendToServer(message) {
+    if (isPopout) {
+      if (bc) {
+        console.log('[BC popout] forward', message && message.type, message);
+        try { bc.postMessage({ kind: 'forward', message: message }); } catch (err) {
+          console.warn('[BC popout] postMessage failed', err);
+        }
+      } else {
+        console.warn('[BC popout] no BroadcastChannel — dropping', message);
+      }
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify(message)); } catch {}
+    }
+  }
+
+  // Notify any popouts that this (main) window is going away. Popouts will show
+  // a "disconnected from main" banner until a new main window opens and answers
+  // their retried `hello`.
+  window.addEventListener('beforeunload', () => {
+    if (!isPopout && bc) {
+      try { bc.postMessage({ kind: 'main-closing' }); } catch {}
+    }
+  });
+
   function openWs(onOpen) {
     wasKicked = false;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
@@ -507,7 +962,21 @@
     }
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(proto + '//' + location.host);
-    ws.onopen = onOpen;
+    ws.onopen = function() {
+      // v1 protocol: send `hello` first so the server knows our
+      // capabilities. Legacy servers (pre-v1.5.14) treat it as an
+      // unknown message and ignore it; the rest of the flow is
+      // unchanged for them.
+      try {
+        ws.send(JSON.stringify({
+          type: 'hello',
+          protocolVersion: 1,
+          clientVersion: 'web',
+          clientPlatform: 'web',
+        }));
+      } catch {}
+      onOpen();
+    };
     ws.onmessage = function(event) {
       var msg;
       try { msg = JSON.parse(event.data); } catch { return; }
@@ -516,6 +985,7 @@
     ws.onclose = function() {
       clearInterval(pingInterval);
       pingInterval = null;
+      if (bc) { try { bc.postMessage({ kind: 'connection', online: false, reason: wasKicked ? 'kicked' : 'closed' }); } catch {} }
       if (wasKicked) return;
       if (mainUI.classList.contains('hidden')) {
         connectBtn.textContent = 'Connect';
@@ -543,6 +1013,15 @@
 
   function handleMessage(msg) {
     switch (msg.type) {
+      case 'hello':
+        // Server's protocol-version + version banner. Store on the ws
+        // for later UI use; no behavior change today.
+        try {
+          ws._serverProtocolVersion = msg.protocolVersion | 0;
+          ws._serverVersion = String(msg.serverVersion || '');
+          ws._serverCapabilities = Array.isArray(msg.capabilities) ? msg.capabilities : [];
+        } catch {}
+        break;
       case 'auth-mode':
         // Server tells us which login form to show
         authMode = msg.mode || 'token';
@@ -566,9 +1045,16 @@
         connectScreen.classList.add('hidden');
         mainUI.classList.remove('hidden');
         tabBar.classList.remove('hidden');
+        // Open BroadcastChannel so any popout windows opened from this session mirror our state
+        setupMainBroadcastChannel();
+        if (bc) { try { bc.postMessage({ kind: 'connection', online: true }); sendStateSnapshot(); } catch {} }
         requestWakeLock(); // keep screen on while connected
         connectBtn.textContent = authMode === 'club' ? 'Log In' : 'Connect';
         connectBtn.disabled = false;
+        // Adopt the current VFO lock state so the button paints correctly
+        // on reconnect / page reload.
+        vfoLocked = !!msg.vfoLocked;
+        updateVfoLockUi();
         // Club member info
         if (msg.member) {
           clubMember = msg.member;
@@ -586,15 +1072,46 @@
         startPing();
         showWelcome();
         drainOfflineQueue();
+        // Re-upload any voice macros we have locally that the desktop
+        // may not have received. If the user records a voice macro
+        // while WS is briefly disconnected (network blip, desktop
+        // restart), the original ft8Send silently drops the upload —
+        // the phone has the recording in IndexedDB but the desktop
+        // doesn't. Later when phone IndexedDB clears (Safari ITP),
+        // the recording is gone. Re-uploading on every connect catches
+        // that case. Server's "if audio is non-empty, write file" is
+        // idempotent, so re-pushes of recordings the desktop already
+        // has are harmless.
+        try { reuploadLocalVoiceMacros(); } catch (e) { console.warn('voice-macro reupload failed:', e); }
+        // Reset JTCAT state on reconnect — desktop may have stopped the engine while we were away
+        ft8Running = false;
+        // If already on FT8 tab, restart engine + tune to the active band
+        if (activeTab === 'ft8') {
+          ft8Send({ type: 'jtcat-start', mode: ft8Mode });
+          var selOpt = ft8BandSelect.options[ft8BandSelect.selectedIndex];
+          if (selOpt) ft8Send({ type: 'jtcat-set-band', band: selOpt.value, freqKhz: parseInt(selOpt.dataset.freq, 10) });
+        }
+        // If already on SSTV tab, refresh the gallery — any images decoded
+        // while we were backgrounded / asleep would have broadcast to a dead
+        // socket and been lost. Replace-style request drops stale thumbnails
+        // and pulls the newest 10 from disk. (Tab-switch already covers the
+        // case where the user navigates to SSTV fresh.)
+        if (activeTab === 'sstv' && typeof sstvPhoneRequestGallery === 'function') {
+          sstvPhoneRequestGallery(10, 0, true);
+        }
         if (activeTab === 'spots' || activeTab === 'map') {
           filterToolbar.classList.remove('hidden');
         }
         if (msg.colorblindMode) applyRemoteColorblind(true);
         // CW keyer availability
         cwAvailable = !!msg.cwAvailable;
+        // Default to true when not specified — desktop only sends false when
+        // it's actively determined paddle keying can't reach the radio.
+        cwPaddleAvailable = msg.cwPaddleAvailable !== false;
         updateCwPanelVisibility();
         updateSsbPanelVisibility();
         if (msg.settings) {
+          echoSettings = msg.settings;
           myCallsign = msg.settings.myCallsign || '';
           phoneGrid = msg.settings.grid || phoneGrid;
           clusterConnected = !!msg.settings.clusterConnected;
@@ -629,6 +1146,17 @@
             rotorEnabled = !!msg.settings.rotorActive;
             updateRotorBtn();
           }
+          // Sync local iambic keyer with desktop's keyer config. Mode is
+          // usually phone-driven (user toggles it here), but the desktop
+          // owns paddle-swap so we have to learn it from settings.
+          if (msg.settings.cwKeyerMode) {
+            cwMode = msg.settings.cwKeyerMode;
+            localCwKeyer.setMode(cwMode);
+          }
+          if (typeof msg.settings.cwSwapPaddles === 'boolean') {
+            cwSwapPaddles = msg.settings.cwSwapPaddles;
+            localCwKeyer.setSwap(cwSwapPaddles);
+          }
         }
         updateCwEnableBtn();
         // Load WebSDR stations from settings
@@ -642,6 +1170,11 @@
 
       case 'tune-blocked':
         showToast(msg.reason || 'Tune blocked by license restrictions', 4000);
+        break;
+
+      case 'vfo-lock-state':
+        vfoLocked = !!msg.locked;
+        updateVfoLockUi();
         break;
 
       case 'rig-blocked':
@@ -675,6 +1208,18 @@
         updateEchoSwrRatio(msg.value);
         break;
 
+      case 'alc':
+        updateEchoAlc(msg.value);
+        break;
+
+      case 'power':
+        updateEchoPower(msg.value);
+        break;
+
+      case 'tx-meter':
+        updateEchoTxMeter(msg.value);
+        break;
+
       case 'tgxl-status':
         echoTgxlSection.classList.remove('hidden');
         echoTgxlUpdateButtons(msg.antenna || 0, msg.labels);
@@ -685,15 +1230,23 @@
         break;
 
       case 'voice-macro-sync': {
-        // Incoming voice macro from desktop — store locally
-        var vmBinary = atob(msg.audio);
-        var vmBytes = new Uint8Array(vmBinary.length);
-        for (var vi = 0; vi < vmBinary.length; vi++) vmBytes[vi] = vmBinary.charCodeAt(vi);
-        var vmBlob = new Blob([vmBytes], { type: 'audio/webm' });
-        ssbDbPut(msg.idx, vmBlob, function() { renderSsbMacros(); });
+        // Incoming voice macro from desktop — store locally. Guard
+        // against empty audio: a label-only update with audio:'' would
+        // otherwise put an empty blob into IndexedDB and wipe the
+        // existing recording. Today's desktop never sends with empty
+        // audio (3rd-party / future paths might), but the cost of the
+        // guard is zero so let's be safe.
+        if (msg.audio) {
+          var vmBinary = atob(msg.audio);
+          var vmBytes = new Uint8Array(vmBinary.length);
+          for (var vi = 0; vi < vmBinary.length; vi++) vmBytes[vi] = vmBinary.charCodeAt(vi);
+          var vmBlob = new Blob([vmBytes], { type: 'audio/webm' });
+          ssbDbPut(msg.idx, vmBlob, function() { renderSsbMacros(); });
+        }
         if (msg.label != null) {
           ssbMacroLabels[msg.idx] = msg.label;
           localStorage.setItem('echocat-ssb-labels', JSON.stringify(ssbMacroLabels));
+          if (!msg.audio) renderSsbMacros();
         }
         break;
       }
@@ -707,6 +1260,13 @@
           renderSsbMacros();
         }
         break;
+      case 'vfo-profiles':
+        // Desktop pushed the current profile list (initial or after a change).
+        // Hand off to the VFO widget IIFE — it owns the rendering.
+        if (typeof window.__vfReceiveProfiles === 'function') {
+          window.__vfReceiveProfiles(Array.isArray(msg.profiles) ? msg.profiles : []);
+        }
+        break;
 
       case 'freedv-sync': {
         var syncEl = document.getElementById('echo-freedv-sync');
@@ -718,8 +1278,10 @@
 
       case 'qrz-result':
         if (msg.callsign && msg.callsign.toUpperCase() === tunedCallsign.toUpperCase().split('/')[0]) {
-          tunedOpName = msg.fname || '';
+          // Prefer nickname over fname (matches desktop QRZ display logic)
+          tunedOpName = msg.nickname || msg.fname || '';
           tunedState = msg.state || '';
+          tunedCountry = msg.country || '';
         }
         break;
 
@@ -736,6 +1298,7 @@
         spots = msg.data || [];
         renderSpots();
         if (activeTab === 'map') renderMapSpots();
+        if (bc) { try { bc.postMessage({ kind: 'spots', data: spots }); } catch {} }
         break;
 
       case 'directory':
@@ -790,19 +1353,46 @@
         updateCwEnableBtn();
         break;
 
+      case 'cw-paddle-available':
+        // Desktop reports whether paddle keying can actually reach the
+        // radio. False = TIOCMSET unsupported AND no pyserial fallback;
+        // suppress local sidetone so the user doesn't get confused by
+        // tone with no RF (KM4CFT 2026-04-29).
+        cwPaddleAvailable = msg.available !== false;
+        if (!cwPaddleAvailable) {
+          // Stop any in-progress paddle sidetone immediately
+          if (typeof localCwKeyer !== 'undefined' && localCwKeyer) {
+            try { localCwKeyer.paddleDit(false); localCwKeyer.paddleDah(false); } catch (e) {}
+          }
+        }
+        updatePaddleHelp();
+        break;
+
       case 'cw-state':
-        stopCwTextSidetone(); // cancel text playback if paddle keying arrives
+        // Sidetone is driven locally (see createLocalCwKeyer) — server echo
+        // here just reflects what the radio is actually keying, used for
+        // the visual indicator. Text-macro sidetone still yields to paddle.
+        stopCwTextSidetone();
         cwIndicator.classList.toggle('active', !!msg.keying);
-        handleCwSidetone(!!msg.keying);
         break;
 
       case 'cw-config-ack':
-        if (msg.wpm) { cwWpm = msg.wpm; cwWpmLabel.textContent = cwWpm + ' WPM'; }
+        if (msg.wpm) {
+          cwWpm = msg.wpm;
+          cwWpmLabel.textContent = cwWpm + ' WPM';
+          localCwKeyer.setWpm(msg.wpm);
+          if (window.__vfSyncCw) window.__vfSyncCw();
+        }
         if (msg.mode) {
           cwMode = msg.mode;
+          localCwKeyer.setMode(msg.mode);
           cwModeB.classList.toggle('active', cwMode === 'iambicB');
           cwModeA.classList.toggle('active', cwMode === 'iambicA');
           cwModeStr.classList.toggle('active', cwMode === 'straight');
+        }
+        if (typeof msg.swap === 'boolean') {
+          cwSwapPaddles = msg.swap;
+          localCwKeyer.setSwap(msg.swap);
         }
         break;
 
@@ -850,6 +1440,12 @@
         sessionContacts = msg.contacts || [];
         renderContacts();
         updateLogBadge();
+        // Re-check the currently tuned spot — a freshly logged contact could
+        // turn the current tune into a dupe.
+        if (tunedCallsign) {
+          tunedDupe = findEchoSessionDupe(tunedCallsign, tunedFreqKhz, currentMode);
+          if (typeof window.__vfRenderAll === 'function') window.__vfRenderAll();
+        }
         break;
 
       case 'worked-parks':
@@ -865,6 +1461,33 @@
         renderSpots();
         if (activeTab === 'map') renderMapSpots();
         break;
+
+      case 'worked-today': {
+        // Fallback / supplement for the full worked-qsos push when it
+        // gets size-capped for active loggers (>256 KB). Today-only
+        // payload is bounded so it's always delivered. Merge into the
+        // workedQsos Map so isWorkedSpot() finds these entries.
+        if (Array.isArray(msg.entries)) {
+          for (const e of msg.entries) {
+            if (!e || !e.call) continue;
+            const call = String(e.call).toUpperCase();
+            const log = { date: e.date || '', ref: e.ref || '', band: e.band || '', mode: e.mode || '' };
+            const list = workedQsos.get(call) || [];
+            // Skip exact duplicates from the full push.
+            const dup = list.some(l => l.date === log.date && l.ref === log.ref && l.band === log.band && l.mode === log.mode);
+            if (!dup) {
+              list.push(log);
+              workedQsos.set(call, list);
+            }
+          }
+          if (workedQsos.size > 0) {
+            spotsDropdown.querySelector('.rc-hide-worked-row').style.display = '';
+          }
+          renderSpots();
+          if (activeTab === 'map') renderMapSpots();
+        }
+        break;
+      }
 
       case 'cluster-state':
         clusterConnected = !!msg.connected;
@@ -886,7 +1509,36 @@
           if (msg.settings.enableRotor != null) { rotorConfigured = !!msg.settings.enableRotor; rotorEnabled = !!msg.settings.rotorActive; updateRotorBtn(); }
           if (msg.settings.remoteCwMacros) syncMacrosFromSettings(msg.settings.remoteCwMacros);
           if (msg.settings.customCatButtons) loadCustomCatButtons(msg.settings.customCatButtons);
+          if (msg.settings.cwKeyerMode) {
+            cwMode = msg.settings.cwKeyerMode;
+            localCwKeyer.setMode(cwMode);
+          }
+          if (typeof msg.settings.cwSwapPaddles === 'boolean') {
+            cwSwapPaddles = msg.settings.cwSwapPaddles;
+            localCwKeyer.setSwap(cwSwapPaddles);
+          }
           syncTuningUI();
+          // Sync SSTV templates if updated
+          if (msg.settings.sstvTemplates || msg.settings.sstvTextElements) {
+            echoSettings = Object.assign(echoSettings || {}, msg.settings);
+            sstvPhoneLoadSettings();
+          }
+          // Re-hydrate the WebSDR / KiwiSDR station list. Without this, an
+          // auth-ok that arrived before the desktop's _remoteSettings was
+          // fully populated leaves the station selector empty for the rest
+          // of the session — only a fresh reconnect (or an unrelated
+          // settings round-trip) ever brings the list back. KO6M
+          // 2026-05-05 ("did it once and now it shows nothing").
+          if (typeof kiwiLoadStationsE === 'function' && (
+              'kiwiSdrHost1' in msg.settings ||
+              'kiwiSdrHost2' in msg.settings ||
+              'kiwiSdrHost3' in msg.settings ||
+              'kiwiSdrLabel1' in msg.settings ||
+              'kiwiSdrLabel2' in msg.settings ||
+              'kiwiSdrLabel3' in msg.settings ||
+              'kiwiSdrHost' in msg.settings)) {
+            kiwiLoadStationsE(msg.settings);
+          }
         }
         break;
 
@@ -963,7 +1615,6 @@
 
       case 'jtcat-cycle':
         ft8CycleSlot = msg.slot || '--';
-        ft8CycleIndicator.textContent = msg.slot === 'even' ? 'E' : msg.slot === 'odd' ? 'O' : '--';
         ft8CycleBoundary = Date.now();
         ft8StartCountdown();
         break;
@@ -980,7 +1631,12 @@
           ft8TxFreqDisplay.textContent = 'TX: ' + msg.txFreq + ' Hz';
         }
         if (ft8Transmitting && ft8TxMsg) {
-          ft8AddTxRow(ft8TxMsg);
+          // Remember what we're sending so the cycle-decode handler can
+          // render this in the correct cycle slot once the engine reports
+          // results=[] for the TX cycle. Don't render directly here — by
+          // the time the cycle decode arrives (~14s later), live append
+          // would land in the *previous* cycle's section.
+          ft8PendingTxMsg = ft8TxMsg;
         }
         break;
 
@@ -1030,6 +1686,53 @@
       case 'kiwi-audio':
         if (typeof handleKiwiMessage === 'function') handleKiwiMessage(msg);
         break;
+
+      // --- SSTV ---
+      case 'sstv-tx-status':
+        sstvPhoneRxActive = false;
+        if (msg.state === 'tx') {
+          sstvPhoneStartTxProgress(msg.durationSec || 0);
+          if (sstvPhoneStatus) { sstvPhoneStatus.textContent = 'Transmitting...'; sstvPhoneStatus.style.color = 'var(--accent)'; }
+        } else if (msg.state === 'auto-rx') {
+          if (sstvPhoneStatus) {
+            sstvPhoneStatus.textContent = 'Auto-SSTV ' + (msg.freqKhz ? (msg.freqKhz / 1000).toFixed(3) : '') + ' MHz';
+            sstvPhoneStatus.style.color = 'var(--pota)';
+          }
+        } else {
+          sstvPhoneStopTxProgress();
+          if (sstvPhoneStatus) { sstvPhoneStatus.textContent = 'Ready'; sstvPhoneStatus.style.color = 'var(--text-dim)'; }
+        }
+        sstvPhoneUpdateSendBtn();
+        break;
+      case 'sstv-rx-progress': {
+        var pct = Math.round((msg.progress || 0) * 100);
+        sstvPhoneRxActive = true;
+        if (sstvPhoneStatus) {
+          sstvPhoneStatus.textContent = 'Receiving ' + pct + '%';
+          sstvPhoneStatus.style.color = 'var(--pota)';
+        }
+        if (sstvPhoneDecodeStatus) {
+          sstvPhoneDecodeStatus.style.display = '';
+          sstvPhoneDecodeStatus.textContent = 'Decoding ' + (msg.line || 0) + '/' + (msg.totalLines || '?') + ' (' + pct + '%)';
+        }
+        sstvPhoneUpdateSendBtn();
+        break;
+      }
+      case 'sstv-rx-image':
+        sstvPhoneRxActive = false;
+        if (sstvPhoneStatus) { sstvPhoneStatus.textContent = 'Ready'; sstvPhoneStatus.style.color = 'var(--text-dim)'; }
+        sstvPhoneUpdateSendBtn();
+        sstvPhoneAddRxImage(msg);
+        break;
+      case 'sstv-gallery':
+        sstvPhoneHandleGallery(msg);
+        break;
+      case 'sstv-wf-bins':
+        sstvPhoneDrawWfLine(msg.bins);
+        break;
+      case 'sstv-compose-state':
+        sstvPhoneApplyComposeState(msg);
+        break;
     }
   }
 
@@ -1037,14 +1740,41 @@
   function updateStatus(s) {
     if (s.freq > 100000) { // ignore bogus values below 100 kHz
       freqDisplay.textContent = formatFreq(s.freq);
+      const prevFreqKhz = currentFreqKhz;
       currentFreqKhz = s.freq / 1000;
+      if (bc) { try { bc.postMessage({ kind: 'vfo', freqKhz: currentFreqKhz, mode: (modeBadge && modeBadge.textContent) || '' }); } catch {} }
+      // Repaint the Dir list so the tuned net/broadcast ring tracks the radio
+      // (e.g. someone spinning the VFO on desktop while ECHOCAT shows Dir).
+      if (activeTab === 'dir' && Math.abs(currentFreqKhz - prevFreqKhz) > 0.05) {
+        renderDirectoryTab();
+      }
+      // Sync SSTV phone frequency dropdown
+      if (sstvFreqPhone) {
+        var khz = Math.round(s.freq / 1000);
+        for (var i = 0; i < sstvFreqPhone.options.length; i++) {
+          if (parseInt(sstvFreqPhone.options[i].value) === khz) {
+            sstvFreqPhone.selectedIndex = i;
+            break;
+          }
+        }
+      }
     }
     if (s.mode) {
       currentMode = s.mode;
       // Display friendly name for FreeDV modes
       const mUp = s.mode.toUpperCase();
       modeBadge.textContent = mUp.startsWith('FREEDV') ? (mUp.includes('RADE') ? 'RADE' : 'FreeDV') : s.mode;
-      const isVoice = (mUp === 'SSB' || mUp === 'USB' || mUp === 'LSB' || mUp === 'FM' || mUp === 'AM' || mUp.startsWith('FREEDV'));
+      // PKTUSB / PKTLSB / DIGU / DIGL are SSB sub-band positions used for
+      // FT8/FT4/FreeDV — they're voice-capable carriers, not CW. Without
+      // these, FreeDV (which lands the rig on PKTLSB on lower bands and
+      // PKTUSB on upper) hides the PTT button on phones. (G7-Chris report.)
+      const isVoice = (mUp === 'SSB' || mUp === 'USB' || mUp === 'LSB' ||
+                       mUp === 'FM' || mUp === 'AM' ||
+                       mUp === 'AMN' || mUp === 'FMN' ||
+                       mUp === 'PKTUSB' || mUp === 'PKTLSB' ||
+                       mUp === 'DIGU' || mUp === 'DIGL' ||
+                       mUp === 'USB-D' || mUp === 'LSB-D' ||
+                       mUp.startsWith('FREEDV'));
       pttBtn.classList.toggle('hidden', !isVoice);
       estopBtn.classList.toggle('hidden', !isVoice);
       updateCwPanelVisibility();
@@ -1065,6 +1795,9 @@
         pttBtn.classList.remove('active');
         muteRxAudio(false);
       }
+      // VK3AWA: cut SDR audio while transmitting so the operator doesn't
+      // hear themselves through the remote receiver.
+      if (kiwiGainNodeE) kiwiGainNodeE.gain.value = s.txState ? 0 : 1;
     }
     // Rig controls state
     if (s.nb !== undefined) {
@@ -1100,10 +1833,18 @@
       soRfGainRow.classList.toggle('hidden', !s.capabilities.rfgain);
       soTxPowerRow.classList.toggle('hidden', !s.capabilities.txpower);
       rcVfoGroup.classList.toggle('hidden', !s.capabilities.vfo);
+      // Rig On/Off — show wherever the radio's CAT set supports PS0/PS1, 0x18, or equivalent.
+      // Applies to both the Settings-overlay group and the VFO widget row.
+      const rcPowerGroup = document.getElementById('rc-power');
+      if (rcPowerGroup) rcPowerGroup.classList.toggle('hidden', !s.capabilities.power);
+      const vfPowerRow = document.getElementById('vf-power-row');
+      if (vfPowerRow) vfPowerRow.classList.toggle('hidden', !s.capabilities.power);
       // Clamp TX power slider to radio's min/max
       if (s.capabilities.minPower != null) rcTxPowerSlider.min = s.capabilities.minPower;
       if (s.capabilities.maxPower != null) rcTxPowerSlider.max = s.capabilities.maxPower;
     }
+    // Mirror the same state into the optional VFO panel widgets.
+    if (window.__vfUpdateRig) window.__vfUpdateRig(s);
   }
 
   function formatBw(hz) {
@@ -1137,6 +1878,17 @@
     if (todayQsos.length === 0) return false;
     const spotBand = (s.band || '').toUpperCase();
     const spotMode = (s.mode || '').toUpperCase();
+    const spotRef = (s.reference || '').toUpperCase();
+    // Same roving-activator fix as the desktop: match on the park/summit
+    // reference too when the spot has one, otherwise a different park for a
+    // previously-worked call would be falsely grayed. (NG9P report, 2026-04)
+    if (spotRef) {
+      return todayQsos.some(e =>
+        (e.ref || '').toUpperCase() === spotRef &&
+        (!spotBand || e.band === spotBand) &&
+        (!spotMode || e.mode === spotMode)
+      );
+    }
     if (spotBand || spotMode) {
       return todayQsos.some(e =>
         (!spotBand || e.band === spotBand) &&
@@ -1151,9 +1903,12 @@
   }
 
   // Map spot mode to filter category
-  var KNOWN_MODES = new Set(['CW', 'SSB', 'FT8', 'FT4', 'FM', 'RTTY', 'FREEDV']);
+  var KNOWN_MODES = new Set(['CW', 'SSB', 'FT8', 'FT4', 'JS8', 'FM', 'RTTY', 'PSK31', 'FREEDV']);
   function spotModeCategory(mode) {
-    if (!mode) return 'other';
+    // Distinguish "no mode listed" (some POTA activators only spot a
+    // freq) from "mode listed but exotic" (AM, etc.). Lets users untick
+    // FreeDV/Other while keeping no-mode activations visible.
+    if (!mode) return 'unknown';
     var m = mode.toUpperCase();
     if (m === 'USB' || m === 'LSB') return 'SSB';
     if (m === 'AM') return 'other';
@@ -1172,6 +1927,9 @@
       if (regions && s.continent && !regions.has(s.continent)) return false;
       if (showNewOnly && !isNewPark(s)) return false;
       if (hideWorked && isWorkedSpot(s)) return false;
+      // Band-scoped hide (Hide button on each row). Drops out as soon as the
+      // spot appears on a different band.
+      if (isCallBandHidden(s.callsign, s.band)) return false;
       return true;
     });
     filtered.sort((a, b) => {
@@ -1198,6 +1956,25 @@
     return filtered;
   }
 
+  // Per-column grid-track widths (px). Callsign is always the first column.
+  // These widths are what drive row alignment: every .spot-card shares the
+  // same grid-template-columns so callsign/freq/dist/buttons stack in the
+  // same X coordinates regardless of content length.
+  const SPOT_COL_WIDTHS = {
+    call: 120, freq: 80, mode: 56, band: 48,
+    dist: 60, ref: 84, name: 150, region: 56,
+    src: 56, age: 52, skip: 40, hide: 40, log: 40
+  };
+  function computeSpotGrid() {
+    const parts = [SPOT_COL_WIDTHS.call + 'px'];
+    for (const key of colOrder) {
+      if (!colShow[key]) continue;
+      const w = SPOT_COL_WIDTHS[key];
+      if (w) parts.push(w + 'px');
+    }
+    return parts.join(' ');
+  }
+
   function renderSpots() {
     const filtered = getFilteredSpots();
 
@@ -1205,6 +1982,10 @@
       spotList.innerHTML = '<div class="spot-empty">No spots</div>';
       return;
     }
+
+    // Grid template shared by every card — recomputed each render in case
+    // the user toggled column visibility or reordered columns in Settings.
+    spotList.style.setProperty('--spot-grid', computeSpotGrid());
 
     spotList.innerHTML = filtered.map(s => {
       const srcClass = 'source-' + (s.source || 'pota');
@@ -1226,9 +2007,12 @@
       const freqStr = formatSpotFreq(s.frequency);
       const src = s.source || 'pota';
       const srcLabel = src.toUpperCase();
-      const newBadge = newPark ? '<span class="new-badge">NEW</span>' : '';
-      const logBtn = isNet ? '' : '<button type="button" class="spot-log-btn">L</button>';
-      const skipBtn = isNet ? '' : `<button type="button" class="spot-skip-btn" data-skipfreq="${s.frequency}">${isSkipped ? 'U' : 'S'}</button>`;
+      const newBadge = newPark ? '<span class="new-badge">N</span>' : '';
+      const logBtn = isNet ? '<span class="spot-btn-empty"></span>' : '<button type="button" class="spot-log-btn">L</button>';
+      const skipBtn = isNet ? '<span class="spot-btn-empty"></span>' : `<button type="button" class="spot-skip-btn" data-skipfreq="${s.frequency}">${isSkipped ? 'U' : 'S'}</button>`;
+      const hideBtn = (isNet || !s.band)
+        ? '<span class="spot-btn-empty"></span>'
+        : `<button type="button" class="spot-hide-btn" data-hidecall="${esc(s.callsign)}" data-hideband="${esc(s.band)}" title="Hide ${esc(s.callsign)} on ${esc(s.band)} until QSY">H</button>`;
       const opName = qrzNameCache[(s.callsign || '').toUpperCase()] || '';
       const spotName = opName || s.parkName || s.comments || '';
 
@@ -1252,13 +2036,21 @@
           }
           case 'src': return `<span class="spot-src source-${src}">${srcLabel}</span>`;
           case 'age': return `<span class="spot-age">${age}</span>`;
-          case 'skip': return isNet ? '' : skipBtn;
-          case 'log': return isNet ? '' : logBtn;
+          case 'skip': return skipBtn;
+          case 'log': return logBtn;
+          case 'hide': return hideBtn;
           default: return '';
         }
       }).join('');
 
-      return `<div class="spot-card ${srcClass}${tunedClass}${newClass}${workedClass}${skipClass}" data-freq="${s.frequency}" data-mode="${s.mode || ''}" data-bearing="${s.bearing || ''}" data-call="${esc(s.callsign)}" data-ref="${esc(ref)}" data-src="${src}">
+      // Secondary refs from cross-source dedup. Multi-type spots
+      // (POTA + SOTA on the same activator) carry these so the log
+      // popup can display + forward all programs without a re-query.
+      const potaRefAttr  = s.potaReference  ? ` data-pota-ref="${esc(s.potaReference)}"`   : '';
+      const sotaRefAttr  = s.sotaReference  ? ` data-sota-ref="${esc(s.sotaReference)}"`   : '';
+      const wwffRefAttr  = s.wwffReference  ? ` data-wwff-ref="${esc(s.wwffReference)}"`   : '';
+      const llotaRefAttr = s.llotaReference ? ` data-llota-ref="${esc(s.llotaReference)}"` : '';
+      return `<div class="spot-card ${srcClass}${tunedClass}${newClass}${workedClass}${skipClass}" data-freq="${s.frequency}" data-mode="${s.mode || ''}" data-bearing="${s.bearing || ''}" data-call="${esc(s.callsign)}" data-ref="${esc(ref)}" data-src="${src}"${potaRefAttr}${sotaRefAttr}${wwffRefAttr}${llotaRefAttr}>
         <span class="spot-call">${workedCheck}${esc(s.callsign)}${donorCallsigns.has((s.callsign || '').toUpperCase()) ? '<span class="donor-paw" title="POTACAT Supporter">\uD83D\uDC3E</span>' : ''}${(s.callsign || '').toUpperCase() === 'K3SBP' ? '<span class="donor-paw" title="POTACAT Creator">\uD83D\uDC08\u200D\u2B1B</span>' : ''}${newBadge}</span>
         ${colHtml}
       </div>`;
@@ -1339,45 +2131,94 @@
     }
   }
 
+  // Call once per spotMap instance — wires the map-level click handler that
+  // clears the sticky popup when the user clicks an empty area.
+  function wireSpotMapClicks(map) {
+    if (!map || map._popoutClickWired) return;
+    map._popoutClickWired = true;
+    map.on('click', () => {
+      _openPopupCall = null;
+    });
+  }
+
   function renderMapSpots() {
     if (!spotMap) return;
-    if (spotMapLayer) spotMapLayer.clearLayers();
-    else spotMapLayer = L.layerGroup().addTo(spotMap);
+    wireSpotMapClicks(spotMap);
+    if (!spotMapLayer) spotMapLayer = L.layerGroup().addTo(spotMap);
 
     const filtered = getFilteredSpots();
     const bounds = [];
+    const initialRender = !spotMapHasFit;
 
+    // Home-QTH marker — reuse across renders unless the grid changed (no flicker).
     if (phoneGrid) {
       const home = gridToLatLonLocal(phoneGrid);
       if (home) {
-        L.circleMarker([home.lat, home.lon], { radius: 8, color: '#e94560', fillColor: '#e94560', fillOpacity: 1 })
-          .bindPopup('Home QTH').addTo(spotMapLayer);
+        if (_mapHomeGrid !== phoneGrid) {
+          if (_mapHomeMarker) { try { spotMapLayer.removeLayer(_mapHomeMarker); } catch {} }
+          _mapHomeMarker = L.circleMarker([home.lat, home.lon], { radius: 8, color: '#e94560', fillColor: '#e94560', fillOpacity: 1 })
+            .bindPopup('Home QTH');
+          _mapHomeMarker.addTo(spotMapLayer);
+          _mapHomeGrid = phoneGrid;
+        }
         bounds.push([home.lat, home.lon]);
       }
+    } else if (_mapHomeMarker) {
+      try { spotMapLayer.removeLayer(_mapHomeMarker); } catch {}
+      _mapHomeMarker = null;
+      _mapHomeGrid = null;
     }
 
+    // Differential spot markers — update existing, add new, remove missing.
+    // Keeps any open popup intact across the ~2s spot-push cycle.
+    const presentKeys = new Set();
     filtered.forEach(s => {
       if (!s.lat || !s.lon) return;
+      const key = s.callsign + '|' + s.frequency;
+      presentKeys.add(key);
       const color = SOURCE_COLORS_MAP[s.source] || '#888';
       const dist = formatSpotDist(s.distance);
       const ref = s.reference || s.locationDesc || '';
-      const marker = L.circleMarker([s.lat, s.lon], {
+      const popupHtml = '<b>' + esc(s.callsign) + '</b><br>' + esc(ref) + '<br>' + formatSpotFreq(s.frequency) + ' ' + dist;
+      let marker = _mapMarkers[key];
+      if (marker) {
+        // Existing marker — refresh popup content (distance/time) without recreating.
+        try { marker.setPopupContent(popupHtml); } catch {}
+        bounds.push([s.lat, s.lon]);
+        return;
+      }
+      marker = L.circleMarker([s.lat, s.lon], {
         radius: 7, color, fillColor: color, fillOpacity: 0.8, weight: 1
       });
-      marker.bindPopup('<b>' + esc(s.callsign) + '</b><br>' + esc(ref) + '<br>' + formatSpotFreq(s.frequency) + ' ' + dist);
-      marker.on('click', () => {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'tune', freqKhz: s.frequency, mode: s.mode, bearing: s.bearing ? parseFloat(s.bearing) : undefined }));
-        }
+      marker.bindPopup(popupHtml, { autoClose: false, closeOnClick: false });
+      marker.on('click', (ev) => {
+        _openPopupCall = s.callsign;
+        sendToServer({ type: 'tune', freqKhz: s.frequency, mode: s.mode, bearing: s.bearing ? parseFloat(s.bearing) : undefined });
         tunedFreqKhz = s.frequency;
         drawSpotTuneArc(s.lat, s.lon, s.source);
+        // Prevent the click from bubbling up to the map's click handler (which
+        // would clear _openPopupCall immediately).
+        if (ev && ev.originalEvent && L && L.DomEvent) L.DomEvent.stopPropagation(ev.originalEvent);
       });
       marker.addTo(spotMapLayer);
+      _mapMarkers[key] = marker;
+      // If this is the sticky-popup spot and it just appeared, open its popup.
+      if (_openPopupCall && s.callsign === _openPopupCall && !marker.isPopupOpen()) {
+        setTimeout(() => { try { marker.openPopup(); } catch {} }, 0);
+      }
       bounds.push([s.lat, s.lon]);
     });
 
+    // Remove markers that dropped out of the filter.
+    for (const key of Object.keys(_mapMarkers)) {
+      if (!presentKeys.has(key)) {
+        try { spotMapLayer.removeLayer(_mapMarkers[key]); } catch {}
+        delete _mapMarkers[key];
+      }
+    }
+
     // Only auto-zoom on first render; subsequent updates preserve user's pan/zoom
-    if (!spotMapHasFit) {
+    if (initialRender) {
       if (bounds.length > 1) spotMap.fitBounds(bounds, { padding: [30, 30] });
       else if (bounds.length === 1) spotMap.setView(bounds[0], 5);
       spotMapHasFit = true;
@@ -1421,6 +2262,12 @@
       renderSpots();
       return;
     }
+    const hideTarget = e.target.closest('.spot-hide-btn');
+    if (hideTarget) {
+      toggleCallBandHidden(hideTarget.dataset.hidecall, hideTarget.dataset.hideband);
+      renderSpots();
+      return;
+    }
     const logTarget = e.target.closest('.spot-log-btn');
     if (logTarget) {
       const card = logTarget.closest('.spot-card');
@@ -1431,12 +2278,23 @@
           mode: card.dataset.mode || '',
           sig: srcToSig(card.dataset.src),
           sigInfo: card.dataset.ref || '',
+          // Multi-type cross-program refs from the spot card.
+          potaRef:  card.dataset.potaRef  || '',
+          sotaRef:  card.dataset.sotaRef  || '',
+          wwffRef:  card.dataset.wwffRef  || '',
+          llotaRef: card.dataset.llotaRef || '',
         });
       }
       return;
     }
     const card = e.target.closest('.spot-card');
     if (!card || !ws || ws.readyState !== WebSocket.OPEN) return;
+    // Lock stops the whole selection flow: no tune, no highlight, no VFO
+    // op-info update. Skip/log buttons above still work.
+    if (vfoLocked) {
+      showToast('VFO Locked — Unlock VFO to change frequency', 2000);
+      return;
+    }
     const freqKhz = card.dataset.freq;
     const mode = card.dataset.mode;
     const callsign = card.dataset.call || '';
@@ -1461,16 +2319,30 @@
     const tunedSpot = spots.find(s => s.callsign === callsign && s.frequency === freqKhz);
     echoSpotWpm = tunedSpot && tunedSpot.wpm ? tunedSpot.wpm : null;
     updateEchoCwSpotWpm();
-    // Look up operator name and state from QRZ for CW macros
+    // Look up operator name and state from QRZ for CW macros / VFO op-info
     tunedOpName = '';
     tunedState = '';
+    tunedCountry = '';
+    // Park ref + program (POTA/SOTA/WWFF/LLOTA) come from the spot card itself
+    tunedRef = (card.dataset.ref || '').toUpperCase();
+    tunedSig = (typeof srcToSig === 'function' ? srcToSig(card.dataset.src) : '') || '';
+    // Beam heading from main's haversine on the spot — present on every
+    // spot that has lat/lon/grid resolution (most POTA/SOTA/WWFF/LLOTA, plus
+    // RBN/cluster after cty.dat lookup). Card data-bearing is the source.
+    {
+      const b = parseFloat(card.dataset.bearing);
+      tunedBearing = isFinite(b) ? b : null;
+    }
+    // POTA dupe check — flag if this call+band+mode is already in the
+    // activation's session contacts.
+    tunedDupe = findEchoSessionDupe(callsign, freqKhz, mode);
     if (callsign && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'qrz-lookup', callsign: callsign.toUpperCase().split('/')[0] }));
     }
     spotList.querySelectorAll('.spot-card.tuned').forEach(c => c.classList.remove('tuned'));
     card.classList.add('tuned');
 
-    // FT8/FT4 spot → switch to FT8 tab and hunt the station
+    // FT8/FT4 spot -> switch to FT8 tab and hunt the station
     const modeUpper = (mode || '').toUpperCase();
     if ((modeUpper === 'FT8' || modeUpper === 'FT4' || modeUpper === 'FT2') && callsign) {
       ft8Mode = modeUpper;
@@ -1569,8 +2441,18 @@
   spotsDropdown.querySelector('.rc-spots-panel').addEventListener('change', (e) => {
     const cb = e.target;
     if (cb.dataset.src) {
+      // Desktop's set-sources handler keys on settings-flag names
+      // (enable<Foo> minus the prefix), and the receive path on this side
+      // already translates `cluster` → `dxc` so the DOM checkbox uses `dxc`.
+      // The send path was missing the reverse — phone shipped {..., dxc:true}
+      // and the desktop's map skipped the unknown key, so the DX Cluster
+      // toggle was a no-op. AA6C report. Mirror the existing receive map.
+      const SRC_DOM_TO_WIRE = { dxc: 'cluster' };
       const sources = {};
-      spotsDropdown.querySelectorAll('[data-src]').forEach(c => { sources[c.dataset.src] = c.checked; });
+      spotsDropdown.querySelectorAll('[data-src]').forEach(c => {
+        const wireKey = SRC_DOM_TO_WIRE[c.dataset.src] || c.dataset.src;
+        sources[wireKey] = c.checked;
+      });
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'set-sources', sources }));
       }
@@ -1662,9 +2544,18 @@
     sendFilters();
   });
 
-  // --- Frequency direct input (legacy — kept for keyboard fallback) ---
+  // --- Frequency direct input ---
+  // Tapping the status-bar frequency opens the new Full VFO view (dial,
+  // bands, op info, PTT). The old dial-pad keypad is still reachable via
+  // the freq display INSIDE the VFO view for direct kHz entry.
   freqDisplay.addEventListener('click', () => {
-    openDialPad();
+    const vfo = document.getElementById('vfo-fullview');
+    const vfoBtn = document.getElementById('vfo-fullview-btn');
+    if (vfo && vfoBtn && vfo.classList.contains('hidden')) {
+      vfoBtn.click();
+    } else {
+      openDialPad();
+    }
   });
 
   function submitFreq() {
@@ -1732,6 +2623,10 @@
 
   function dpTune(freqKhz) {
     if (!freqKhz || isNaN(freqKhz) || freqKhz < 100 || freqKhz > 500000) return;
+    if (vfoLocked) {
+      showToast('VFO Locked — Unlock VFO to change frequency', 2000);
+      return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'tune', freqKhz: freqKhz.toString(), mode: '' }));
     }
@@ -1739,6 +2634,21 @@
     const hz = Math.round(freqKhz * 1000);
     freqDisplay.textContent = formatFreq(hz);
     currentFreqKhz = freqKhz;
+  }
+
+  // Shared between WS handler and button click — updates the lock pill visual.
+  function updateVfoLockUi() {
+    const btn = document.getElementById('vf-lock-btn');
+    if (!btn) return;
+    if (vfoLocked) {
+      btn.innerHTML = '&#x1F512;';
+      btn.classList.add('locked');
+      btn.title = 'VFO Locked — tap to unlock';
+    } else {
+      btn.innerHTML = '&#x1F513;';
+      btn.classList.remove('locked');
+      btn.title = 'Tap to lock VFO';
+    }
   }
 
   // Number button clicks
@@ -2126,6 +3036,7 @@
     pttBtn.classList.add('active');
     txBanner.classList.remove('hidden');
     muteRxAudio(true);
+    if (kiwiGainNodeE) kiwiGainNodeE.gain.value = 0;
     // Unmute mic track so audio reaches radio modulator
     if (localAudioStream) localAudioStream.getAudioTracks().forEach(t => { t.enabled = true; });
     if (typeof smConnected !== 'undefined' && smConnected && smMicTrack) smMicTrack.enabled = true;
@@ -2140,6 +3051,7 @@
     pttBtn.classList.remove('active');
     txBanner.classList.add('hidden');
     muteRxAudio(typeof kiwiRxConnected !== 'undefined' && kiwiRxConnected); // stay muted if SDR active
+    if (kiwiGainNodeE) kiwiGainNodeE.gain.value = 1;
     // Re-mute mic track to prevent VOX/feedback TX cycling
     if (localAudioStream) localAudioStream.getAudioTracks().forEach(t => { t.enabled = false; });
     if (typeof smConnected !== 'undefined' && smConnected && smMicTrack) smMicTrack.enabled = false;
@@ -2231,7 +3143,7 @@
     }
 
     // --- Method 3: Keyboard media key events ---
-    // Android translates BT HFP buttons to KEYCODE_MEDIA_PLAY_PAUSE → 'MediaPlayPause'
+    // Android translates BT HFP buttons to KEYCODE_MEDIA_PLAY_PAUSE -> 'MediaPlayPause'
     document.addEventListener('keydown', btPttKeyHandler);
 
     btPttUpdateStatus('Listening...');
@@ -2323,25 +3235,15 @@
     sessionKeepAlive = null;
   }
 
-  function mediaTogglePtt() {
-    if (!audioEnabled) return;
-    if (pttDown) pttStop(); else pttStart();
-    // Re-assert playing state so the next button press fires again
-    if ('mediaSession' in navigator) navigator.mediaSession.playbackState = 'playing';
-    if (sessionKeepAlive) sessionKeepAlive.play().catch(() => {});
-  }
-
-  if ('mediaSession' in navigator) {
-    navigator.mediaSession.setActionHandler('pause', mediaTogglePtt);
-    navigator.mediaSession.setActionHandler('play', mediaTogglePtt);
-    // Some devices/OS versions fire 'stop' instead of 'pause'
-    try { navigator.mediaSession.setActionHandler('stop', mediaTogglePtt); } catch (_) {}
-  }
-
-  // Wired earbud play/pause button — fires as a keyboard event on Android
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'MediaPlayPause') { e.preventDefault(); mediaTogglePtt(); }
-  });
+  // NOTE: previously we registered Media Session play/pause/stop handlers
+  // unconditionally so wired earbuds could toggle PTT. That made every
+  // EarPod / wired-headset play-pause press hijack PTT regardless of
+  // whether the user wanted it (G7-Chris report). The explicit "BT PTT"
+  // toggle in Settings is the opt-in path for headset-button PTT — it
+  // registers the same handlers via btPttStart() and tears them down on
+  // disable. The unconditional registration that lived here has been
+  // removed; the silent session-keepalive (used as a Media Session anchor
+  // by audio start) remains, since it doesn't itself bind any handlers.
 
   // --- Settings Overlay ---
   rigCtrlToggle.addEventListener('click', () => {
@@ -2669,6 +3571,8 @@
     // Always show section — Edit button allows creating buttons from ECHOCAT
     // Re-render editor if open
     if (customCatEditing) renderCustomCatEditor();
+    // Mirror to the optional VFO Custom CAT widget if it's enabled.
+    if (window.__vfRenderCustomCat) window.__vfRenderCustomCat();
   }
 
   function renderCustomCatEditor() {
@@ -2814,6 +3718,53 @@
   var echoSmeterText = document.getElementById('echo-smeter-text');
   var echoSwrBar = document.getElementById('echo-swr-bar');
   var echoSwrText = document.getElementById('echo-swr-text');
+  var echoAlcBar = document.getElementById('echo-alc-bar');
+  var echoAlcText = document.getElementById('echo-alc-text');
+  var echoPwrBar = document.getElementById('echo-pwr-bar');
+  var echoPwrText = document.getElementById('echo-pwr-text');
+  var echoTxBar = document.getElementById('echo-tx-bar');
+  var echoTxText = document.getElementById('echo-tx-text');
+  var soTxBar = document.getElementById('so-tx-bar');
+  var soTxText = document.getElementById('so-tx-text');
+  // PC-side TX peak pushed from the desktop's remote-audio bridge (ECHOCAT
+  // phone audio reaching the radio's USB CODEC). Peaks arrive every ~30ms;
+  // local peak-hold + decay drives the bar so brief peaks stay readable and
+  // the bar fades to "—" when transmission stops.
+  var _txPeakHold = 0;
+  var _txPeakHoldUntil = 0;
+  var _txLastPeak = 0;
+  var _txLastPeakAt = 0;
+  var _txDecayRaf = null;
+  function _drawTxBars(pct, color) {
+    var bg = pct < 0.005 ? '#333' : color;
+    if (echoTxBar) drawEchoBar(echoTxBar, pct, bg);
+    if (soTxBar) drawEchoBar(soTxBar, pct, bg);
+    var txt = pct < 0.005 ? '—' : Math.round(pct * 100) + '%';
+    if (echoTxText) { echoTxText.textContent = txt; echoTxText.style.color = color; }
+    if (soTxText) { soTxText.textContent = txt; soTxText.style.color = color; }
+  }
+  function _txDecayTick() {
+    var now = Date.now();
+    var raw = (now - _txLastPeakAt < 200) ? _txLastPeak : 0;
+    if (raw >= _txPeakHold) { _txPeakHold = raw; _txPeakHoldUntil = now + 800; }
+    else if (now > _txPeakHoldUntil) { _txPeakHold *= 0.92; }
+    var pct = Math.min(1, _txPeakHold);
+    var color = pct < 0.005 ? '#666' : pct < 0.5 ? '#4ecca3' : pct < 0.85 ? '#ffd740' : '#e94560';
+    _drawTxBars(pct, color);
+    if (raw > 0.005 || _txPeakHold > 0.005) {
+      _txDecayRaf = requestAnimationFrame(_txDecayTick);
+    } else {
+      _txDecayRaf = null;
+    }
+  }
+  function updateEchoTxMeter(peak) {
+    _txLastPeak = Math.max(0, Math.min(1, +peak || 0));
+    _txLastPeakAt = Date.now();
+    if (!_txDecayRaf) _txDecayRaf = requestAnimationFrame(_txDecayTick);
+  }
+  // Track the highest watt value seen this session so the bar auto-scales for
+  // QRP (5W), 100W, and amp (1500W) users without needing per-rig config.
+  var echoPwrMaxSeen = 100;
   var echoShowMeter = document.getElementById('echo-show-meter');
   var echoMeterEnabled = localStorage.getItem('echoMeterEnabled') === 'true';
 
@@ -2825,6 +3776,21 @@
     localStorage.setItem('echoMeterEnabled', echoMeterEnabled);
     echoMeterStrip.classList.toggle('hidden', !echoMeterEnabled);
   });
+
+  // Beam heading toggle on the VFO operator card. Hidden by default; users
+  // who want to swing a beam to a station can flip it on (KM4CFT request).
+  var echoShowBearing = document.getElementById('echo-show-bearing');
+  if (echoShowBearing) {
+    echoShowBearing.checked = showVfoBearing;
+    echoShowBearing.addEventListener('change', function() {
+      showVfoBearing = echoShowBearing.checked;
+      localStorage.setItem('echocat-show-vfo-bearing', showVfoBearing);
+      // Re-render the op-card so bearing shows/hides immediately. The full-
+      // view's renderAll is the only path that reads showVfoBearing, and
+      // it's safe to call when fullview is closed (no-ops gracefully).
+      if (typeof window.__vfRenderAll === 'function') window.__vfRenderAll();
+    });
+  }
 
   // FreeDV toggle — sends setting to desktop
   var echoFreedvCb = document.getElementById('echo-enable-freedv');
@@ -2906,6 +3872,8 @@
   }
 
   function updateEchoSmeter(val) {
+    // VFO panel pill mirror (no-op when widget hidden / not initialised)
+    if (window.__vfSetMeter) window.__vfSetMeter(val);
     if (!echoMeterEnabled) return;
     echoMeterStrip.classList.remove('hidden');
     var level = val / 255;
@@ -2920,6 +3888,7 @@
   }
 
   function updateEchoSwr(val) {
+    if (val > 0 && window.__vfSetSwr) window.__vfSetSwr(1.0 + val / 60);
     if (!echoMeterEnabled || val <= 0) return;
     var swr = 1.0 + (val / 60);
     var level = Math.min(1, (swr - 1) / 4);
@@ -2930,12 +3899,39 @@
   }
 
   function updateEchoSwrRatio(swr) {
+    if (window.__vfSetSwr) window.__vfSetSwr(swr);
     if (!echoMeterEnabled) return;
     var level = Math.min(1, (swr - 1) / 4);
     var color = swr <= 1.5 ? '#4ecca3' : swr <= 2.0 ? '#ffd740' : swr <= 3.0 ? '#f0a500' : '#e94560';
     drawEchoBar(echoSwrBar, level, color);
     echoSwrText.textContent = swr < 10 ? swr.toFixed(1) : '>10';
     echoSwrText.style.color = color;
+  }
+
+  function updateEchoAlc(val) {
+    if (!echoMeterEnabled) return;
+    var pct = Math.min(1, val / 255);
+    var color = pct <= 0 ? '#666' : pct < 0.4 ? '#4ecca3' : pct < 0.7 ? '#ffd740' : pct < 0.9 ? '#f0a500' : '#e94560';
+    drawEchoBar(echoAlcBar, pct, pct <= 0 ? '#333' : color);
+    echoAlcText.textContent = pct <= 0 ? '\u2014' : Math.round(pct * 100) + '%';
+    echoAlcText.style.color = color;
+  }
+
+  function updateEchoPower(watts) {
+    if (window.__vfSetPwr) window.__vfSetPwr(watts);
+    if (!echoMeterEnabled) return;
+    var w = Math.max(0, +watts || 0);
+    if (w > echoPwrMaxSeen) echoPwrMaxSeen = w;
+    var level = Math.min(1, w / echoPwrMaxSeen);
+    // Color hot when within 90% of the highest TX seen this session — gives
+    // useful visual feedback regardless of QRP / 100W / amp setup.
+    var color = w === 0 ? '#4ecca3'
+              : level < 0.5 ? '#4ecca3'
+              : level < 0.9 ? '#ffd740'
+              : '#e94560';
+    drawEchoBar(echoPwrBar, level, color);
+    echoPwrText.textContent = w >= 100 ? Math.round(w) + 'W' : w.toFixed(1) + 'W';
+    echoPwrText.style.color = color;
   }
 
   // --- Audio Level Meters & Gain Controls ---
@@ -2957,25 +3953,39 @@
     if (txGainNode) txGainNode.gain.value = pct / 100;
   });
 
+  // RX clipping telemetry — when samples hit ±full-scale the ADC is pinning
+  // and POTACAT's sliders can't rescue the signal. Throttled to one toast per
+  // 5 minutes so it stays informative rather than nagging.
+  let _rxClipUntil = 0;      // timestamp: show the on-meter CLIP pip until then
+  let _lastRxClipToast = 0;
+
   function drawMeter(canvas, analyser) {
     if (!canvas || !analyser) return;
     var ctx = canvas.getContext('2d');
     var w = canvas.width, h = canvas.height;
     var data = new Uint8Array(analyser.frequencyBinCount);
     analyser.getByteTimeDomainData(data);
-    // Calculate RMS level
+    // Calculate RMS level + peak sample (peak catches transient clipping that
+    // RMS smears away)
     var sum = 0;
+    var peak = 0;
     for (var i = 0; i < data.length; i++) {
       var v = (data[i] - 128) / 128;
       sum += v * v;
+      var a = v < 0 ? -v : v;
+      if (a > peak) peak = a;
     }
     var rms = Math.sqrt(sum / data.length);
     var db = rms > 0 ? 20 * Math.log10(rms) : -60;
-    var level = Math.max(0, Math.min(1, (db + 40) / 40)); // -40dB to 0dB → 0-1
+    var level = Math.max(0, Math.min(1, (db + 40) / 40)); // -40dB to 0dB -> 0-1
+    var clipping = canvas === rxMeterCanvas && peak >= 0.985;
+    if (clipping) {
+      _rxClipUntil = Date.now() + 600; // keep the indicator up for 600 ms
+      maybeShowClipToast();
+    }
     // Draw bar
     ctx.clearRect(0, 0, w, h);
     var barW = Math.round(level * w);
-    // Green → yellow → red gradient
     if (level < 0.6) ctx.fillStyle = '#4ecca3';
     else if (level < 0.85) ctx.fillStyle = '#ffd740';
     else ctx.fillStyle = '#e94560';
@@ -2983,6 +3993,21 @@
     // Peak line
     ctx.fillStyle = 'rgba(255,255,255,0.3)';
     ctx.fillRect(barW - 1, 0, 1, h);
+    // Clipping pip — a bright red "CLIP" block at the far right of the RX
+    // meter when recent peaks hit full-scale
+    if (canvas === rxMeterCanvas && Date.now() < _rxClipUntil) {
+      ctx.fillStyle = '#ff1744';
+      ctx.fillRect(w - 3, 0, 3, h);
+    }
+  }
+
+  function maybeShowClipToast() {
+    var now = Date.now();
+    if (now - _lastRxClipToast < 5 * 60 * 1000) return;
+    _lastRxClipToast = now;
+    if (typeof showToast === 'function') {
+      showToast('RX audio is clipping — lower your rig\u2019s USB AF Output (Icom: Menu \u2192 Set \u2192 Connectors \u2192 USB AF Output Level) or your OS Recording level. POTACAT\u2019s RX slider cannot undo ADC clipping.', 7000, true);
+    }
   }
 
   function startMeterRendering() {
@@ -3022,13 +4047,28 @@
 
   audioConnectBtn.addEventListener('click', async () => {
     audioConnectBtn.textContent = 'Connecting...';
-    await startAudio();
-    // First startAudio() gets mic permission; second connects WebRTC
-    if (micReady && !audioEnabled) {
+    // Watchdog: if the first tap only managed to grant mic permission but the
+    // audio channel didn't finish opening (common on iOS Safari / some
+    // Chromium builds where the post-getUserMedia continuation loses its
+    // "user gesture" status, so AudioContext / media play() won't start),
+    // relabel the button so the user knows exactly what to do next instead
+    // of staring at "Connecting..." forever.
+    const watchdog = setTimeout(() => {
+      if (!audioEnabled && !audioConnectBtn.classList.contains('hidden')) {
+        audioConnectBtn.textContent = micReady ? 'Tap once more to finish' : 'Tap to retry';
+      }
+    }, 2000);
+    try {
       await startAudio();
-    }
-    if (!audioEnabled) {
-      audioConnectBtn.textContent = 'Tap to Connect Audio';
+      // First startAudio() gets mic permission; second connects WebRTC
+      if (micReady && !audioEnabled) {
+        await startAudio();
+      }
+    } finally {
+      clearTimeout(watchdog);
+      if (!audioEnabled && !audioConnectBtn.classList.contains('hidden')) {
+        audioConnectBtn.textContent = micReady ? 'Tap once more to finish' : 'Tap to Connect Audio';
+      }
     }
   });
 
@@ -3063,14 +4103,14 @@
         // Create AudioContext during user gesture so iOS Safari doesn't block it
         try {
           audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-          // RX chain: source → gainNode → rxAnalyser → destination
+          // RX chain: source -> gainNode -> rxAnalyser -> destination
           gainNode = audioCtx.createGain();
           gainNode.gain.value = VOL_STEPS[volBoostLevel];
           rxAnalyser = audioCtx.createAnalyser();
           rxAnalyser.fftSize = 256;
           gainNode.connect(rxAnalyser);
           rxAnalyser.connect(audioCtx.destination);
-          // TX chain: mic → txGainNode → txAnalyser (metering only, audio sent via WebRTC track)
+          // TX chain: mic -> txGainNode -> txAnalyser (metering only, audio sent via WebRTC track)
           txGainNode = audioCtx.createGain();
           txGainNode.gain.value = 1.0;
           txAnalyser = audioCtx.createAnalyser();
@@ -3209,7 +4249,7 @@
     }
   }
 
-  // --- Volume Boost (cycles 1x → 2x → 3x) ---
+  // --- Volume Boost (cycles 1x -> 2x -> 3x) ---
   volBoostBtn.addEventListener('click', () => {
     volBoostLevel = (volBoostLevel + 1) % VOL_STEPS.length;
     var gain = VOL_STEPS[volBoostLevel];
@@ -3328,7 +4368,7 @@
 
   function defaultRst(mode) {
     const m = (mode || '').toUpperCase();
-    if (m === 'CW' || m === 'FT8' || m === 'FT4' || m === 'FT2' || m === 'RTTY') return '599';
+    if (m === 'CW' || m === 'FT8' || m === 'FT4' || m === 'FT2' || m === 'JS8' || m === 'RTTY' || m === 'PSK31' || m === 'PSK') return '599';
     return '59';
   }
 
@@ -3370,15 +4410,21 @@
     cb.addEventListener('change', () => {
       logRespotCommentWrap.classList.toggle('hidden', !cb.checked);
     });
-    // Pre-fill comment template
-    const tmpl = targets.includes('dxc') ? dxRespotTemplate : respotTemplate;
+    // Pre-fill comment — prefer the user's last-customized value if any,
+    // otherwise fall back to the configured template. Placeholder substitution
+    // applies to BOTH so {rst}/{QTH}/{mycallsign} stay dynamic regardless.
+    const isDxc = targets.includes('dxc');
+    const tmpl = isDxc ? dxRespotTemplate : respotTemplate;
+    const saved = respotPersist.get(isDxc);
+    const base = saved != null ? saved : tmpl;
     const rstVal = logRstSent.value || '59';
-    logRespotComment.value = tmpl
+    logRespotComment.value = base
       .replace(/\{rst\}/gi, rstVal)
       .replace(/\{QTH\}/gi, phoneGrid || '')
       .replace(/\{mycallsign\}/gi, myCallsign || '');
-    // Store targets for submit
+    // Store targets for submit + persist
     logRespotSection.dataset.targets = targets.join(',');
+    logRespotComment.dataset.dxc = isDxc ? '1' : '';
   }
 
   // =============================================
@@ -3434,13 +4480,17 @@
     cb.addEventListener('change', () => {
       ltRespotCommentWrap.classList.toggle('hidden', !cb.checked);
     });
-    const tmpl = targets.includes('dxc') ? dxRespotTemplate : respotTemplate;
+    const isDxc = targets.includes('dxc');
+    const tmpl = isDxc ? dxRespotTemplate : respotTemplate;
+    const saved = respotPersist.get(isDxc);
+    const base = saved != null ? saved : tmpl;
     const rstVal = ltRstSent.value || '59';
-    ltRespotComment.value = tmpl
+    ltRespotComment.value = base
       .replace(/\{rst\}/gi, rstVal)
       .replace(/\{QTH\}/gi, phoneGrid || '')
       .replace(/\{mycallsign\}/gi, myCallsign || '');
     ltRespotSection.dataset.targets = targets.join(',');
+    ltRespotComment.dataset.dxc = isDxc ? '1' : '';
   }
 
   // Log tab type picker
@@ -3450,10 +4500,10 @@
     selectLtType(chip.dataset.type);
   });
 
-  // Log tab ref input → update respot
+  // Log tab ref input -> update respot
   ltRefInput.addEventListener('input', updateLtRespot);
 
-  // Log tab mode change → update RST defaults + respot
+  // Log tab mode change -> update RST defaults + respot
   ltMode.addEventListener('change', () => {
     const rst = defaultRst(ltMode.value);
     ltRstSent.value = rst;
@@ -3555,11 +4605,51 @@
   // Update respot comment when ref changes
   logRefInput.addEventListener('input', updateLogRespot);
 
+  // Map a CAT-reported mode to one of the log-sheet dropdown options.
+  // The phone log dropdown only carries ADIF-style modes (SSB / CW /
+  // FT8 / etc.) — without this, modes coming straight from CAT (USB /
+  // LSB / PKTUSB / PKTLSB / DIGU / DIGL / USB-D / LSB-D) didn't match
+  // any option and the dropdown rendered blank. The spots-table "L"
+  // button worked because spot data already carries normalized ADIF
+  // modes; the VFO full-view LOG button used currentMode directly,
+  // which is what the rig reports.
+  const LOG_MODE_OPTIONS = ['SSB','CW','FT8','FT4','FT2','JS8','FM','RTTY','PSK31','AM'];
+  function aliasModeForLogSheet(rawMode) {
+    const m = (rawMode || '').toUpperCase();
+    if (!m) return 'SSB';
+    if (LOG_MODE_OPTIONS.indexOf(m) !== -1) return m;
+    if (m === 'USB' || m === 'LSB') return 'SSB';
+    if (m === 'PKTUSB' || m === 'PKTLSB' || m === 'DIGU' || m === 'DIGL' ||
+        m === 'USB-D' || m === 'LSB-D' || m === 'DATA' || m === 'DATAU' || m === 'DATAL') {
+      return 'FT8';
+    }
+    return 'SSB';
+  }
+
+  // Multi-OTA refs from the spot card. Held while the log sheet is open
+  // and forwarded on the log-qso payload so the desktop can populate
+  // POTA_REF / SOTA_REF / WWFF_REF / LLOTA_REF independently in ADIF.
+  let logMultiRefs = { pota: '', sota: '', wwff: '', llota: '' };
+  const logMultiChipsEl = document.getElementById('log-multi-chips');
+
+  function renderMultiChips() {
+    const order = ['pota', 'sota', 'wwff', 'llota'];
+    const labels = { pota: 'POTA', sota: 'SOTA', wwff: 'WWFF', llota: 'LLOTA' };
+    const parts = [];
+    for (const t of order) {
+      if (logMultiRefs[t]) {
+        parts.push(`<span class="log-multi-chip" data-type="${t}">${labels[t]} ${logMultiRefs[t]}</span>`);
+      }
+    }
+    logMultiChipsEl.innerHTML = parts.join('');
+    logMultiChipsEl.classList.toggle('hidden', parts.length === 0);
+  }
+
   function openLogSheet(prefill) {
     const p = prefill || {};
     logCall.value = p.callsign || '';
     logFreq.value = p.freqKhz || (currentFreqKhz ? String(Math.round(currentFreqKhz * 10) / 10) : '');
-    const mode = p.mode || currentMode || 'SSB';
+    const mode = aliasModeForLogSheet(p.mode || currentMode);
     logMode.value = mode;
     logRstSent.value = p.rstSent || defaultRst(mode);
     logRstRcvd.value = p.rstRcvd || defaultRst(mode);
@@ -3578,6 +4668,24 @@
     // Pre-fill reference from spot
     logRefInput.value = p.sigInfo || '';
     logRefName.textContent = '';
+
+    // Capture multi-OTA secondary refs from the spot card data
+    // attributes (set by the spot list renderer when cross-source
+    // dedup tagged the spot with multiple programs). Casey decision
+    // #3 — show them visibly without an expand click.
+    logMultiRefs = {
+      pota:  (p.potaRef  || '').toUpperCase(),
+      sota:  (p.sotaRef  || '').toUpperCase(),
+      wwff:  (p.wwffRef  || '').toUpperCase(),
+      llota: (p.llotaRef || '').toUpperCase(),
+    };
+    // The primary type's ref came in via sigInfo; absorb it into the
+    // matching multi-ref slot so the chip strip + payload are the
+    // single source of truth on which programs apply to this QSO.
+    if (type && type !== 'dx' && p.sigInfo) {
+      logMultiRefs[type] = p.sigInfo.toUpperCase();
+    }
+    renderMultiChips();
 
     // Reset respot
     logRespotComment.value = '';
@@ -3639,6 +4747,21 @@
         sigInfo,
       };
       if (logSheetComment) baseData.userComment = logSheetComment;
+
+      // Multi-OTA: forward every program ref the spot was tagged with
+      // (or that the user typed into the primary input). Desktop's
+      // log-qso handler accepts these and writes them to POTA_REF /
+      // SOTA_REF / WWFF_REF / LLOTA_REF independently in ADIF. The
+      // primary type's typed ref overrides whatever came from the
+      // spot card (n-fer support: comma-separated values flow as-is).
+      const liveMulti = Object.assign({}, logMultiRefs);
+      if (logSelectedType && logSelectedType !== 'dx' && rawRef) {
+        liveMulti[logSelectedType] = rawRef;
+      }
+      if (liveMulti.pota)  baseData.potaRef  = liveMulti.pota;
+      if (liveMulti.sota)  baseData.sotaRef  = liveMulti.sota;
+      if (liveMulti.wwff)  baseData.wwffRef  = liveMulti.wwff;
+      if (liveMulti.llota) baseData.llotaRef = liveMulti.llota;
 
       // Respot flags
       const respotCb = document.getElementById('log-respot-cb');
@@ -3730,13 +4853,16 @@
     logbookView.classList.add('hidden');
     ft8View.classList.add('hidden');
     if (dirView) dirView.classList.add('hidden');
+    if (sstvView) { sstvView.classList.add('hidden'); sstvView.style.display = 'none'; }
+    // Popout trigger: visible only on the Map tab, and only in non-popout windows
+    if (mapPopoutBtn) mapPopoutBtn.classList.toggle('hidden', isPopout || tab !== 'map');
     if (scanning) stopScan();
-    // Show/hide PTT button — hide when FT8 tab is active
-    pttBtn.style.display = tab === 'ft8' ? 'none' : '';
-    // Hide entire bottom bar (Audio/PTT/STOP) on FT8 tab — no voice audio needed
-    bottomBar.style.display = tab === 'ft8' ? 'none' : '';
-    // Hide Scan button and freq step arrows on FT8 tab — not relevant
-    scanBtn.style.display = tab === 'ft8' ? 'none' : '';
+    // Show/hide PTT button — hide when FT8/SSTV tab is active
+    pttBtn.style.display = (tab === 'ft8' || tab === 'sstv') ? 'none' : '';
+    // Hide entire bottom bar on FT8/SSTV tab
+    bottomBar.style.display = (tab === 'ft8' || tab === 'sstv') ? 'none' : '';
+    // Hide Scan button and freq step arrows on FT8/SSTV tab
+    scanBtn.style.display = (tab === 'ft8' || tab === 'sstv') ? 'none' : '';
     var freqStepBtns = document.getElementById('freq-step-btns');
     if (freqStepBtns) freqStepBtns.style.display = tab === 'ft8' ? 'none' : '';
     // Hide CW/SSB panels on tabs where they're not relevant
@@ -3803,6 +4929,30 @@
     } else if (tab === 'dir') {
       if (dirView) dirView.classList.remove('hidden');
       renderDirectoryTab();
+    } else if (tab === 'sstv') {
+      if (sstvView) { sstvView.classList.remove('hidden'); sstvView.style.display = 'flex'; }
+      // Open SSTV on desktop + fetch recent decodes
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'sstv-open' }));
+        // Ask desktop to push its current compose so the phone mirrors what the
+        // user already built (background image + text layers). Desktop replies
+        // with an 'sstv-compose-state' message.
+        ws.send(JSON.stringify({ type: 'sstv-get-compose' }));
+        // QSY the radio to the phone's selected SSTV freq — otherwise it stays
+        // on whatever POTA spot was last tuned.
+        try {
+          var freqEl = document.getElementById('sstv-freq-phone');
+          if (freqEl && freqEl.value) {
+            var fOpt = freqEl.options[freqEl.selectedIndex];
+            var fMode = (fOpt && fOpt.dataset.mode) || (parseInt(freqEl.value) < 10000 ? 'LSB' : 'USB');
+            ws.send(JSON.stringify({ type: 'tune', freqKhz: freqEl.value, mode: fMode }));
+          }
+        } catch (e) {}
+      }
+      sstvPhoneRequestGallery(10, 0);
+      // Paint the compose canvas immediately — otherwise it sits blank until
+      // the user taps it (which triggers a redraw via the touch handlers).
+      if (typeof sstvRenderPhoneCompose === 'function') sstvRenderPhoneCompose();
     }
   }
 
@@ -4520,13 +5670,23 @@
   const welcomeOk = document.getElementById('welcome-ok');
 
   function showWelcome() {
+    // Check both: phone localStorage (fast path) AND server-pushed flag
+    // (survives Safari ITP wiping localStorage on the phone). The server
+    // flag is set in echoSettings via auth-ok handshake.
     if (localStorage.getItem('echocat-welcome-dismissed')) return;
+    if (echoSettings && echoSettings.echocatWelcomeDismissed) return;
     welcomeOverlay.classList.remove('hidden');
   }
 
   welcomeOk.addEventListener('click', () => {
     if (welcomeHide.checked) {
       localStorage.setItem('echocat-welcome-dismissed', '1');
+      // Mirror to desktop so it survives a phone-side localStorage wipe
+      // (Safari ITP, browser cache clear, etc.). The user shouldn't have
+      // to dismiss this every login.
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'save-echo-pref', key: 'echocatWelcomeDismissed', value: true }));
+      }
     }
     welcomeOverlay.classList.add('hidden');
   });
@@ -4735,12 +5895,17 @@
     log.appendChild(sep);
 
     if (results.length === 0) {
-      if (ft8Transmitting && ft8TxMsg) {
+      if (ft8PendingTxMsg) {
+        // We transmitted during this cycle — show what we sent in the
+        // history so the operator can see "what step did I send" without
+        // looking at the QSO tracker. Cleared after rendering so the
+        // next quiet cycle shows "No decodes" again.
         const row = document.createElement('div');
         row.className = 'ft8-row ft8-tx';
-        row.innerHTML = '<span class="ft8-db">TX</span><span class="ft8-msg">' + esc(ft8TxMsg) + '</span>';
+        row.innerHTML = '<span class="ft8-db">TX</span><span class="ft8-msg">' + esc(ft8PendingTxMsg) + '</span>';
         log.appendChild(row);
-      } else if (!ft8Transmitting) {
+        ft8PendingTxMsg = '';
+      } else {
         const row = document.createElement('div');
         row.className = 'ft8-row';
         row.innerHTML = '<span class="ft8-msg" style="color:#666">No decodes</span>';
@@ -4836,37 +6001,62 @@
     log.scrollTop = log.scrollHeight;
   }
 
-  function ft8ClickDecode(decode) {
-    // If it's a CQ, reply to it
+  // Same FT8 next-step inference as renderer/jtcat-popout.js — see the
+  // comment block there for the why. Conflating steps 3 and 4 (R-prefixed
+  // signal report vs plain signal report) and treating their step-2 grid
+  // reply as a fresh CQ-reply caused double-click sequencing to roll back
+  // the QSO. Chris N4RDX 2026-04-29.
+  function ft8InferReplyStep(decode, myCall) {
     const text = (decode.text || '').toUpperCase();
-    if (text.startsWith('CQ ')) {
-      // Parse: CQ [optional dx/na/etc] CALLSIGN GRID
-      const parts = text.split(/\s+/);
+    const parts = text.split(/\s+/);
+    const me = (myCall || '').toUpperCase();
+    if (text.indexOf('CQ ') === 0) {
       let callIdx = 1;
-      // Skip CQ modifiers (CQ DX, CQ NA, etc.)
       if (parts.length > 3 && parts[1].length <= 4 && !/[0-9]/.test(parts[1])) callIdx = 2;
       const call = parts[callIdx] || '';
-      const grid = parts[callIdx + 1] || '';
-      if (call) {
-        ft8Send({ type: 'jtcat-reply', call, grid, df: decode.df || 1500, sliceId: decode.sliceId });
-      }
-    } else if (myCallsign && text.indexOf(myCallsign.toUpperCase()) >= 0) {
-      // Directed at us — parse caller and reply (handles CQ→QSO transition on click)
-      const parts = text.split(/\s+/);
-      const mc = myCallsign.toUpperCase();
-      // Format: MYCALL THEIRCALL PAYLOAD — caller is the part that isn't our callsign
-      const caller = parts.find(p => p !== mc && /^[A-Z0-9]{3,}/.test(p));
-      const gridOrReport = parts[2] || '';
-      const grid = /^[A-R]{2}[0-9]{2}$/i.test(gridOrReport) ? gridOrReport : '';
-      if (caller) {
-        ft8Send({ type: 'jtcat-reply', call: caller, grid, df: decode.df || 1500, sliceId: decode.sliceId });
-      }
-    } else {
-      // Click on a non-CQ, non-directed decode — set TX freq to their freq
-      if (decode.df) {
-        ft8Send({ type: 'jtcat-set-tx-freq', hz: decode.df });
-      }
+      const theirGrid = parts[callIdx + 1] || '';
+      if (!call) return null;
+      return { step: 'reply-cq', call, theirGrid };
     }
+    if (parts.length >= 2 && me && parts[0] === me && parts[1]) {
+      const fromCall = parts[1];
+      const payload = parts[2] || '';
+      if (payload === 'RR73' || payload === 'RRR' || payload === '73') {
+        return { step: 'send-73', call: fromCall };
+      }
+      const rRpt = payload.match(/^R([+-]\d{2})$/);
+      if (rRpt) return { step: 'send-rr73', call: fromCall, theirReport: rRpt[1] };
+      const plainRpt = payload.match(/^([+-]\d{2})$/);
+      if (plainRpt) return { step: 'send-r-report', call: fromCall, theirReport: plainRpt[1] };
+      if (/^[A-R]{2}[0-9]{2}$/i.test(payload)) {
+        return { step: 'send-report', call: fromCall, theirGrid: payload };
+      }
+      return { step: 'reply-cq', call: fromCall };
+    }
+    return null;
+  }
+
+  function ft8ClickDecode(decode) {
+    const action = ft8InferReplyStep(decode, myCallsign);
+    if (!action) {
+      // Not a CQ, not addressed to us — just retune.
+      if (decode.df) ft8Send({ type: 'jtcat-set-tx-freq', hz: decode.df });
+      return;
+    }
+    ft8Send({
+      type: 'jtcat-reply',
+      call: action.call,
+      df: decode.df || 1500,
+      sliceId: decode.sliceId,
+      snr: decode.db,
+      nextStep: action.step,
+      theirGrid: action.theirGrid,
+      theirReport: action.theirReport,
+      // Legacy fields for back-compat:
+      grid: action.theirGrid || '',
+      report: action.theirReport,
+      rr73: action.step === 'send-73' || undefined,
+    });
   }
 
   // --- QSO Exchange display ---
@@ -4912,7 +6102,7 @@
     const rows = [];
     const myCall = q.myCall || myCallsign || '';
     if (q.mode === 'cq') {
-      // CQ flow: CQ(tx) → reply(rx) → report(tx) → R+rpt(rx) → RR73(tx)
+      // CQ flow: CQ(tx) -> reply(rx) -> report(tx) -> R+rpt(rx) -> RR73(tx)
       rows.push({ tx: true, text: 'CQ ' + myCall + ' ' + (q.myGrid || ''), done: true, active: q.phase === 'cq' });
       if (q.call) {
         rows.push({ tx: false, text: q.call + ' ' + myCall + ' ' + (q.grid || ''), directed: true, done: q.phase !== 'cq', active: false });
@@ -4923,7 +6113,7 @@
         rows.push({ tx: true, text: q.call + ' ' + myCall + ' RR73', done: q.phase === 'done', active: q.phase === 'cq-rr73' });
       }
     } else {
-      // Reply flow: reply(tx) → rpt(rx) → R+rpt(tx) → RR73(rx) → 73(tx)
+      // Reply flow: reply(tx) -> rpt(rx) -> R+rpt(tx) -> RR73(rx) -> 73(tx)
       const theirCall = q.call || '';
       rows.push({ tx: true, text: theirCall + ' ' + myCall + ' ' + (q.myGrid || ''), done: true, active: q.phase === 'reply' });
       if (q.report) {
@@ -4982,7 +6172,7 @@
     for (let x = 0; x < w; x++) {
       const idx = Math.floor(x * step);
       const val = bins[idx] || 0;
-      // Map 0-255 to color (blue→cyan→yellow→red)
+      // Map 0-255 to color (blue->cyan->yellow->red)
       const r = val > 170 ? 255 : val > 85 ? (val - 85) * 3 : 0;
       const g = val > 170 ? 255 - (val - 170) * 3 : val > 85 ? 255 : val * 3;
       const b = val > 85 ? 0 : 255 - val * 3;
@@ -5011,7 +6201,7 @@
     }
   });
 
-  // Slot cycle: auto → even → odd → auto
+  // Slot cycle: auto -> even -> odd -> auto
   ft8SlotBtn.addEventListener('click', () => {
     if (ft8TxSlot === 'auto') ft8TxSlot = 'even';
     else if (ft8TxSlot === 'even') ft8TxSlot = 'odd';
@@ -5269,14 +6459,119 @@
   }
 
   let cwAvailable = false;
+  let cwPaddleAvailable = true;
   let cwWpm = 20;
   let cwMode = 'iambicB';
+  let cwSwapPaddles = false;
   let cwSidetoneFreq = 600;
   let cwSidetoneVol = 0.8;
   let cwAudioCtx = null;
   let cwOsc = null;
   let cwGain = null;
   let cwKeying = false;
+
+  // --- Local iambic CW keyer ---
+  // Runs in the browser in parallel with the desktop's keyer. The desktop
+  // still does the real radio keying; this one only drives phone sidetone,
+  // so paddle → tone has zero network round-trip. As long as WPM / mode /
+  // swap stay in sync (server echoes via cw-config-ack), the two produce
+  // identical element patterns from identical paddle inputs.
+  function createLocalCwKeyer(onKey) {
+    var IDLE = 0, TONE = 1, IES = 2;
+    var state = IDLE;
+    var wpm = 20, mode = 'iambicB', swap = false;
+    var ditPressed = false, dahPressed = false;
+    var ditLatch = false, dahLatch = false;
+    var currentIsDit = false;
+    var bothAtStart = false;
+    var toneTimer = null, iesTimer = null;
+    var ditPressStart = 0, dahPressStart = 0;
+    var GHOST_MS = 12;
+    function ditMs() { return Math.round(1200 / wpm); }
+    function dahMs() { return ditMs() * 3; }
+    function clearTimers() {
+      if (toneTimer) { clearTimeout(toneTimer); toneTimer = null; }
+      if (iesTimer)  { clearTimeout(iesTimer);  iesTimer  = null; }
+    }
+    function startElement(isDit) {
+      state = TONE;
+      currentIsDit = isDit;
+      bothAtStart = ditPressed && dahPressed;
+      ditLatch = false; dahLatch = false;
+      onKey(true);
+      clearTimers();
+      toneTimer = setTimeout(onToneEnd, isDit ? ditMs() : dahMs());
+    }
+    function onToneEnd() {
+      toneTimer = null;
+      onKey(false);
+      state = IES;
+      iesTimer = setTimeout(onIesEnd, ditMs());
+    }
+    function onIesEnd() {
+      iesTimer = null;
+      var oppLatch = currentIsDit ? dahLatch : ditLatch;
+      var oppDown  = currentIsDit ? dahPressed : ditPressed;
+      var sameLatch = currentIsDit ? ditLatch : dahLatch;
+      var sameDown  = currentIsDit ? ditPressed : dahPressed;
+      if (oppLatch || oppDown) { startElement(!currentIsDit); return; }
+      if (sameLatch || sameDown) { startElement(currentIsDit); return; }
+      if (mode === 'iambicB' && bothAtStart && !ditPressed && !dahPressed) {
+        bothAtStart = false;
+        startElement(!currentIsDit);
+        return;
+      }
+      state = IDLE;
+    }
+    function handleDit(pressed) {
+      ditPressed = pressed;
+      if (mode === 'straight') { onKey(pressed); return; }
+      if (pressed) {
+        ditPressStart = Date.now();
+        if (state === IDLE) startElement(true);
+        else ditLatch = true;
+      } else {
+        // Ghost-press cleanup (Android BT MIDI etc. — matches server keyer)
+        var held = Date.now() - ditPressStart;
+        if (ditLatch && held < GHOST_MS && state !== IDLE) ditLatch = false;
+      }
+    }
+    function handleDah(pressed) {
+      dahPressed = pressed;
+      if (mode === 'straight') return;
+      if (pressed) {
+        dahPressStart = Date.now();
+        if (state === IDLE) startElement(false);
+        else dahLatch = true;
+      } else {
+        var held = Date.now() - dahPressStart;
+        if (dahLatch && held < GHOST_MS && state !== IDLE) dahLatch = false;
+      }
+    }
+    return {
+      paddleDit: function(pressed) { swap ? handleDah(pressed) : handleDit(pressed); },
+      paddleDah: function(pressed) { swap ? handleDit(pressed) : handleDah(pressed); },
+      setWpm: function(v) { wpm = Math.max(5, Math.min(50, v | 0)); },
+      setMode: function(m) {
+        if (m === 'iambicA' || m === 'iambicB' || m === 'straight') {
+          mode = m;
+          if (state !== IDLE) { clearTimers(); state = IDLE; onKey(false); }
+        }
+      },
+      setSwap: function(b) { swap = !!b; },
+      stop: function() {
+        clearTimers();
+        ditPressed = dahPressed = ditLatch = dahLatch = false;
+        if (state !== IDLE) { state = IDLE; onKey(false); }
+      },
+    };
+  }
+  var localCwKeyer = createLocalCwKeyer(function(down) {
+    // Phone-side sidetone is now driven by the local keyer, not by the
+    // server's cw-state echo. The indicator class toggle still comes from
+    // cw-state so it reflects what the server/radio actually keyed.
+    handleCwSidetone(down);
+  });
 
   // Default macros — overridden by server settings if configured
   var DEFAULT_CW_MACROS = [
@@ -5307,12 +6602,67 @@
 
   // Unlock AudioContext on first user interaction (Chromium autoplay policy)
   var cwAudioUnlocked = false;
+
+  // iOS Safari (and to a lesser extent Android Chrome) takes 1-3 seconds
+  // after AudioContext.resume() before the audio thread is actually
+  // producing samples. Events scheduled inside that warmup window are
+  // silently dropped, so the first part of any oscillator-based sidetone
+  // (CW macro, paddle) gets eaten — KM4CFT on v1.5.8 reported ~3s of
+  // silence before sidetone begins, with a "click" right before. The
+  // standard iOS unlock trick is to schedule a 1-sample silent
+  // buffer-source play immediately after creating/resuming — it forces
+  // the audio thread to actually spin up so the next real schedule is
+  // on a warm engine.
+  function primeCwAudio() {
+    if (!cwAudioCtx) return;
+    try {
+      var buf = cwAudioCtx.createBuffer(1, 1, cwAudioCtx.sampleRate);
+      var src = cwAudioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(cwAudioCtx.destination);
+      src.start(0);
+    } catch (e) { /* nothing more we can do */ }
+  }
+
+  // Perpetual silent anchor — a zero-gain oscillator that runs forever
+  // (until tab close) to keep the audio thread from going to sleep
+  // between bursts of activity. The 1-sample prime above wakes the
+  // engine but iOS will doze it again after ~30s of silence; for paddle
+  // keying that meant the FIRST dit after a quiet pause hit the cold-
+  // start window all over again (KM4CFT: macros work, TinyMIDI paddle
+  // has a pause before sidetone — the macro's multi-second sequence
+  // keeps the engine awake, a single brief dit doesn't). Connecting a
+  // continuously-running oscillator at gain 0 prevents the doze
+  // entirely, so every paddle event lands on a fully-warm engine.
+  // Battery cost is negligible (gain 0 = no actual audio output).
+  var cwAnchorOsc = null;
+  function ensureCwAnchor() {
+    if (!cwAudioCtx || cwAnchorOsc) return;
+    try {
+      var osc = cwAudioCtx.createOscillator();
+      osc.frequency.value = 1;        // anything; gain is 0 so it's silent
+      var g = cwAudioCtx.createGain();
+      g.gain.value = 0;
+      osc.connect(g);
+      g.connect(cwAudioCtx.destination);
+      osc.start();
+      cwAnchorOsc = osc;
+    } catch (e) { /* skip on platforms that refuse */ }
+  }
+
   function ensureCwAudioCtx() {
     if (!cwAudioCtx) {
       cwAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      primeCwAudio();
+      ensureCwAnchor();
     }
     if (cwAudioCtx.state === 'suspended') {
-      cwAudioCtx.resume();
+      // resume() is async on Safari — fire-and-forget is fine because the
+      // prime below kicks the engine awake regardless of when the promise
+      // settles.
+      try { cwAudioCtx.resume(); } catch (e) {}
+      primeCwAudio();
+      ensureCwAnchor(); // re-arm in case the anchor was torn down on suspend
     }
     return cwAudioCtx;
   }
@@ -5331,24 +6681,36 @@
   function handleCwSidetone(keying) {
     cwKeying = keying;
     if (!cwAudioCtx) ensureCwAudioCtx();
+    var now = cwAudioCtx.currentTime;
+    var ramp = 0.003; // 3ms attack/decay (matches text sidetone path)
     if (keying) {
       if (cwOsc) return; // already playing
       cwOsc = cwAudioCtx.createOscillator();
       cwOsc.type = 'sine';
       cwOsc.frequency.value = cwSidetoneFreq;
       cwGain = cwAudioCtx.createGain();
-      cwGain.gain.value = 0;
+      // Anchor the ramp start so the attack is a precise 0→vol slope.
+      // Without setValueAtTime, the implicit start of linearRampToValueAtTime
+      // is browser-dependent and produced clicks / clipped attacks on phones.
+      cwGain.gain.setValueAtTime(0, now);
+      cwGain.gain.linearRampToValueAtTime(cwSidetoneVol, now + ramp);
       cwOsc.connect(cwGain);
       cwGain.connect(cwAudioCtx.destination);
-      cwOsc.start();
-      cwGain.gain.linearRampToValueAtTime(cwSidetoneVol, cwAudioCtx.currentTime + 0.005);
+      cwOsc.start(now);
     } else {
       if (cwGain) {
-        cwGain.gain.linearRampToValueAtTime(0, cwAudioCtx.currentTime + 0.005);
+        // Freeze whatever the gain is right now, then ramp down — otherwise
+        // a still-rising attack ramp would override our decay target.
+        var v = cwGain.gain.value;
+        cwGain.gain.cancelScheduledValues(now);
+        cwGain.gain.setValueAtTime(v, now);
+        cwGain.gain.linearRampToValueAtTime(0, now + ramp);
       }
       if (cwOsc) {
-        var osc = cwOsc;
-        setTimeout(function() { try { osc.stop(); } catch(e){} }, 10);
+        // Stop on the audio clock, not setTimeout — keeps element gaps clean
+        // when the JS event loop is busy (the bug that produced clipped /
+        // truncated sidetone on phones).
+        try { cwOsc.stop(now + ramp + 0.001); } catch (e) {}
         cwOsc = null;
         cwGain = null;
       }
@@ -5467,7 +6829,7 @@
 
   function sendCwText(text) {
     if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
-    // Expand macros: {op_firstname} → operator name or "OM", {call} → tuned callsign
+    // Expand macros: {op_firstname} -> operator name or "OM", {call} -> tuned callsign
     var expanded = text
       .replace(/\{op_firstname\}/gi, tunedOpName || '')
       .replace(/\{call\}/gi, tunedCallsign || '')
@@ -5512,6 +6874,20 @@
       cwTextSend.click();
     }
   });
+
+  // Stop / cancel any CW macro mid-flight. AA6C 2026-05-05: tapping the
+  // wrong macro button used to mean waiting it out — the desktop already
+  // had ESC, ECHOCAT didn't. Uses the existing cw-stop WS message; the
+  // server now both halts the paddle keyer locally AND emits cw-cancel-text
+  // so main.js aborts the macro across every CW backend.
+  var cwTextStop = document.getElementById('cw-text-stop');
+  if (cwTextStop) {
+    cwTextStop.addEventListener('click', function() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'cw-stop' }));
+      stopCwTextSidetone();
+    });
+  }
 
   // --- Settings: CW enable toggle ---
   function updateCwEnableBtn() {
@@ -5558,6 +6934,15 @@
     }
     cwMacros = newMacros;
     localStorage.setItem('echocat-cw-macros', JSON.stringify(cwMacros));
+    // Push to desktop so the user's edits survive a phone-side
+    // localStorage wipe (Safari ITP and similar). Without this push,
+    // a localStorage clear on the phone took the macros down with it
+    // because the desktop's settings.remoteCwMacros was only ever
+    // received by the phone, never sent. (User report: "every time I
+    // log in via ECHOCAT I must adjust the macros again.")
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'save-cw-macros', macros: cwMacros }));
+    }
     renderCwMacros();
   }
 
@@ -5575,15 +6960,18 @@
     });
   }
 
-  // Sync macros from server settings (if configured on desktop)
+  // Sync macros from server settings. Server is now authoritative —
+  // when the user edits on the phone we push to the desktop, so the
+  // server-pushed copy is always the user's most recent edits (or
+  // defaults if they've never edited). Always trust server. Without
+  // this, a stale-defaults localStorage on the phone outranked the
+  // user's actual edits sitting on the desktop after a localStorage
+  // wipe brought back the defaults file.
   function syncMacrosFromSettings(serverMacros) {
     if (serverMacros && Array.isArray(serverMacros) && serverMacros.length > 0) {
-      // Only overwrite if user hasn't customized locally
-      var localCustom = localStorage.getItem('echocat-cw-macros');
-      if (!localCustom) {
-        cwMacros = serverMacros;
-        renderCwMacros();
-      }
+      cwMacros = serverMacros;
+      try { localStorage.setItem('echocat-cw-macros', JSON.stringify(cwMacros)); } catch {}
+      renderCwMacros();
     }
   }
 
@@ -5593,12 +6981,14 @@
     cwWpmLabel.textContent = cwWpm + ' WPM';
     sendCwConfig();
     updateEchoCwSpotWpm();
+    if (window.__vfSyncCw) window.__vfSyncCw();
   });
   cwWpmUp.addEventListener('click', function() {
     cwWpm = Math.min(50, cwWpm + 1);
     cwWpmLabel.textContent = cwWpm + ' WPM';
     sendCwConfig();
     updateEchoCwSpotWpm();
+    if (window.__vfSyncCw) window.__vfSyncCw();
   });
 
   // Spotted station WPM display + sync
@@ -5708,12 +7098,99 @@
       paddleType = soPaddleType.value;
       localStorage.setItem('echocat-paddle-type', paddleType);
       updateMidiConfigVisibility();
+      updatePaddleHelp();
     });
   }
 
+  // Platform-aware paddle setup help. Three real-world pain points this tries
+  // to head off (from the KM4CFT thread, 2026-04-20):
+  //   1. Users on iOS don't get MIDI support at all — say so up front.
+  //   2. Android users need a BLE-to-WebMIDI bridge app; point them at one.
+  //   3. Safari / older browsers without Web MIDI need a Chromium browser.
+  function updatePaddleHelp() {
+    var helpEl = document.getElementById('paddle-help');
+    if (!helpEl) return;
+    var ua = navigator.userAgent || '';
+    var isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    var isAndroid = /Android/.test(ua);
+    var hasWebMidi = !!navigator.requestMIDIAccess;
+    var bits = [];
+    // Highest-priority message: desktop has reported paddle keying can't
+    // reach the radio. This trumps every other tip — the user needs to
+    // know paddle won't work at all until they fix it on the desktop.
+    if (!cwPaddleAvailable) {
+      bits.push(
+        '<b style="color:var(--accent-red, #e94560);">Paddle keying is currently disabled.</b> ' +
+        'POTACAT Desktop reported it can’t reach the radio’s key line per element. ' +
+        'Common causes: (a) Linux + USB-CDC radio (IC-7300, FT-710, QMX/QDX) where the cdc_acm ' +
+        'kernel driver rejects DTR control; (b) connecting via Hamlib / rigctld, which has ' +
+        'no per-element CW command in its protocol — only mic PTT. ' +
+        'Workaround for either case: wire an external USB-UART adapter (FTDI / CH340) to the ' +
+        'radio’s CW KEY jack and set it as <i>CW Key Port</i> in Settings → Rig. ' +
+        'CW macros and text-send still work without it — only paddle is affected.'
+      );
+      helpEl.innerHTML = bits.join('<br>');
+      helpEl.classList.remove('hidden');
+      return;
+    }
+    if (!hasWebMidi) {
+      if (isIOS) {
+        bits.push('<b>MIDI paddles are not supported on iOS.</b> For paddle use, switch to a desktop / Android browser with Web MIDI (Chrome or Edge).');
+      } else {
+        bits.push('<b>This browser doesn\u2019t support Web MIDI.</b> Switch to Chrome, Edge, or another Chromium browser for USB / Bluetooth MIDI paddles.');
+      }
+    } else if (paddleType === 'midi') {
+      if (isAndroid) {
+        bits.push('<b>Android:</b> install a MIDI bridge like <i>MIDI BLE Connect</i> (Play Store) to expose your Bluetooth paddle to Chrome\u2019s Web MIDI.');
+      } else if (isIOS) {
+        bits.push('<b>iOS:</b> MIDI paddles aren\u2019t supported in mobile Safari. Use a Chromium browser on desktop or Android.');
+      } else {
+        bits.push('<b>Desktop:</b> install <a href="https://potacat.com/tinymidi" target="_blank" rel="noopener" style="color:var(--pota);">TinyMIDI</a> (or your paddle\u2019s own helper app) so ECHOCAT can see the device. If your paddle disconnects after a few seconds, re-open this tab after pairing.');
+      }
+    } else if (paddleType === 'tinymidi') {
+      bits.push('<b>Keyboard mode:</b> paddle sends <code>[</code> (dit) and <code>]</code> (dah). Works in every browser — no MIDI required.');
+    } else if (paddleType === 'vail') {
+      bits.push('<b>Vail / VBand:</b> uses Left/Right Ctrl for dit/dah.');
+    }
+    if (bits.length === 0) { helpEl.classList.add('hidden'); return; }
+    helpEl.innerHTML = bits.join('<br>');
+    helpEl.classList.remove('hidden');
+  }
+  updatePaddleHelp();
+
+  // Per-contact "release safety" — if we told the server a paddle was pressed
+  // but never got around to telling it released (browser keyup lost, MIDI
+  // note-off dropped on Android Bluetooth, tab backgrounded mid-press, etc.),
+  // fire an unconditional release after 8 s. Server has a 1.5 s watchdog too;
+  // this is an extra belt in case spurious keydowns keep resetting it while
+  // the true release is missing.
+  var _paddleReleaseTimer = { dit: null, dah: null };
   function sendPaddle(contact, state) {
+    // Drive the local iambic keyer first (zero-latency sidetone) then forward
+    // to the server over WS (which does the real radio keying). Skip both
+    // sides when desktop has reported paddle keying can't reach the radio
+    // (cwPaddleAvailable=false) — playing sidetone for keys that don't
+    // produce RF was misleading users into thinking POTACAT was broken.
+    if (!cwPaddleAvailable) return;
+    ensureCwAudioCtx();
+    if (contact === 'dit') localCwKeyer.paddleDit(!!state);
+    else if (contact === 'dah') localCwKeyer.paddleDah(!!state);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'paddle', contact: contact, state: state }));
+    }
+    if (_paddleReleaseTimer[contact]) {
+      clearTimeout(_paddleReleaseTimer[contact]);
+      _paddleReleaseTimer[contact] = null;
+    }
+    if (state) {
+      _paddleReleaseTimer[contact] = setTimeout(function() {
+        _paddleReleaseTimer[contact] = null;
+        if (contact === 'dit') { ditDown = false; localCwKeyer.paddleDit(false); }
+        else { dahDown = false; localCwKeyer.paddleDah(false); }
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'paddle', contact: contact, state: 0 }));
+        }
+      }, 8000);
     }
   }
 
@@ -5729,11 +7206,32 @@
     return null;
   }
 
+  // Throttled diagnostic: log once per minute when a paddle key arrives
+  // but cwAvailable is false. KM4CFT on Android: TinyMIDI paddle had
+  // delayed sidetone + radio not keying. If the keydown is silently
+  // dropped here we never see it; surfacing it tells us the desktop
+  // hasn't enabled CW for this client.
+  var _paddleDropLogTs = 0;
+  function logPaddleDrop(reason) {
+    var now = Date.now();
+    if (now - _paddleDropLogTs < 60_000) return;
+    _paddleDropLogTs = now;
+    console.warn('[CW paddle] Ignoring key — ' + reason);
+  }
+
   document.addEventListener('keydown', function(e) {
-    if (!cwAvailable) return;
     if (e.repeat) return;
     if (isInputFocused()) return;
     var contact = matchPaddleKey(e);
+    if (!contact) return;
+    if (!cwAvailable) {
+      logPaddleDrop('cwAvailable is false (desktop hasn\'t enabled CW for this session)');
+      return;
+    }
+    if (!cwPaddleAvailable) {
+      logPaddleDrop('cwPaddleAvailable is false (desktop has determined paddle keying can\'t reach the radio — see verbose log for cause)');
+      return;
+    }
     if (contact === 'dit') {
       e.preventDefault();
       if (!ditDown) { ditDown = true; sendPaddle('dit', 1); }
@@ -5996,6 +7494,35 @@
     });
   }
 
+  // Re-upload every voice-macro recording we have locally to the
+  // desktop. Called on auth-ok so any recording the user made while
+  // the WS was disconnected (and ft8Send silently dropped) finally
+  // makes its way to the desktop's persistent storage.
+  function reuploadLocalVoiceMacros() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ssbCheckSlots(function (filled) {
+      if (!filled || !filled.length) return;
+      filled.forEach(function (idx) {
+        ssbDbGet(idx, function (blob) {
+          if (!blob) return;
+          var reader = new FileReader();
+          reader.onload = function () {
+            try {
+              var b64 = btoa(String.fromCharCode.apply(null, new Uint8Array(reader.result)));
+              ft8Send({
+                type: 'voice-macro-sync',
+                idx: idx,
+                label: ssbMacroLabels[idx] || '',
+                audio: b64,
+              });
+            } catch (e) { /* swallow — best-effort */ }
+          };
+          reader.readAsArrayBuffer(blob);
+        });
+      });
+    });
+  }
+
   // Check which slots have recordings
   function ssbCheckSlots(cb) {
     openSsbDb(function(db) {
@@ -6021,10 +7548,15 @@
     });
   }
 
-  // Voice mode detection
+  // Voice mode detection — includes data sub-bands (PKTUSB/PKTLSB/DIGU/DIGL)
+  // and USB-D/LSB-D which are voice-capable SSB carriers used for FT8/
+  // FreeDV/etc. Keeping these as "voice" lets the SSB macro panel and PTT
+  // button work in FreeDV mode.
   function isVoiceMode(mode) {
     var m = (mode || '').toUpperCase();
-    return m === 'USB' || m === 'LSB' || m === 'SSB' || m === 'FM' || m === 'AM';
+    return m === 'USB' || m === 'LSB' || m === 'SSB' || m === 'FM' || m === 'AM' ||
+           m === 'PKTUSB' || m === 'PKTLSB' || m === 'DIGU' || m === 'DIGL' ||
+           m === 'USB-D' || m === 'LSB-D' || m.indexOf('FREEDV') === 0;
   }
 
   function updateSsbPanelVisibility() {
@@ -6033,10 +7565,19 @@
     ssbPanel.classList.toggle('hidden', !show);
   }
 
-  // Render SSB macro buttons in the panel
+  // Render SSB macro buttons in the panel.
+  // ssbCheckSlots is async (IndexedDB) and this function can be called in
+  // rapid succession (one per incoming voice-macro-sync message). Without a
+  // guard, overlapping callbacks each append their own full set of buttons,
+  // so the row ends up with N copies of every macro. Use a generation token
+  // so only the latest render's callback actually mutates the DOM.
+  var ssbRenderGen = 0;
   function renderSsbMacros() {
+    var gen = ++ssbRenderGen;
     ssbMacroRow.innerHTML = '';
     ssbCheckSlots(function(filled) {
+      if (gen !== ssbRenderGen) return; // superseded by a later render
+      ssbMacroRow.innerHTML = ''; // clear again in case a racing callback slipped in
       for (var i = 0; i < SSB_MACRO_COUNT; i++) {
         if (!ssbMacroLabels[i] && filled.indexOf(i) === -1) continue;
         (function(idx) {
@@ -6065,6 +7606,7 @@
           ssbMacroRow.appendChild(btn);
         })(i);
       }
+      if (window.__vfRenderVoiceMacros) window.__vfRenderVoiceMacros();
     });
   }
 
@@ -6084,7 +7626,7 @@
           ssbPlayingIdx = idx;
           if (btn) btn.classList.add('playing');
 
-          // Create playback graph: AudioBuffer → MediaStreamDestination
+          // Create playback graph: AudioBuffer -> MediaStreamDestination
           ssbPlaybackDest = ctx.createMediaStreamDestination();
           ssbPlaybackSource = ctx.createBufferSource();
           ssbPlaybackSource.buffer = audioBuffer;
@@ -6431,7 +7973,8 @@
       var e = entries[i], n = e.n, cd = e.cd;
       if (cd.status === 'off') continue;
       var card = document.createElement('div');
-      card.className = 'dir-card' + (cd.status === 'live' ? ' dir-live' : cd.status === 'soon' ? ' dir-soon' : '');
+      var isTunedNet = n.frequency && currentFreqKhz && Math.abs(parseFloat(n.frequency) - currentFreqKhz) < 0.5;
+      card.className = 'dir-card' + (cd.status === 'live' ? ' dir-live' : cd.status === 'soon' ? ' dir-soon' : '') + (isTunedNet ? ' tuned' : '');
       var statusHtml = cd.label ? '<span class="dir-card-status ' + cd.status + '">' + cd.label + '</span>' : '';
       card.innerHTML = '<div class="dir-card-row"><span class="dir-card-name">' + (n.name || 'Unknown') + '</span>' + statusHtml + '</div>' +
         '<div class="dir-card-detail"><span class="dir-card-freq">' + (n.frequency || '?') + ' kHz</span> ' + (n.mode || '') + (e.band ? ' \u00b7 ' + e.band : '') +
@@ -6439,14 +7982,41 @@
       (function(net, band) {
         card.addEventListener('click', function() {
           if (!net.frequency) return;
+          if (vfoLocked) {
+            showToast('VFO Locked — Unlock VFO to change frequency', 2000);
+            return;
+          }
           var mode = (net.mode || '').toUpperCase();
           if (mode === 'SSB') {
             var lsbBands = { '160m': 1, '80m': 1, '60m': 1, '40m': 1 };
             mode = lsbBands[band] ? 'LSB' : 'USB';
           }
+          var freqStr = String(net.frequency);
           if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'tune', freqKhz: String(net.frequency), mode: mode }));
+            ws.send(JSON.stringify({ type: 'tune', freqKhz: freqStr, mode: mode }));
           }
+          // Local state update so (a) the matching net row in the spots
+          // table gets the .tuned highlight when the user switches back,
+          // and (b) the VFO op-card shows the net name instead of staying
+          // on the last op/park. Net spots land in `spots` with
+          // source:'net' and frequency matching net.frequency.
+          var hz = parseFloat(freqStr) * 1000;
+          if (hz > 100000) {
+            freqDisplay.textContent = formatFreq(hz);
+            currentFreqKhz = parseFloat(freqStr);
+          }
+          if (mode) modeBadge.textContent = mode;
+          tunedFreqKhz = freqStr;
+          tunedCallsign = net.name || 'HF Net';
+          tunedOpName = '';
+          tunedRef = 'HF NET';
+          tunedSig = '';
+          tunedState = '';
+          tunedCountry = '';
+          renderSpots();
+          // Repaint the Dir list immediately so THIS net gets the tuned
+          // ring (don't wait for the server's freq echo to round-trip).
+          renderDirectoryTab();
         });
       })(n, e.band);
       dirList.appendChild(card);
@@ -6473,7 +8043,8 @@
       var e = entries[i], s = e.s, cd = e.cd;
       if (cd.status === 'off') continue;
       var card = document.createElement('div');
-      card.className = 'dir-card' + (cd.status === 'live' ? ' dir-live' : cd.status === 'soon' ? ' dir-soon' : '');
+      var isTunedSwl = s.frequency && currentFreqKhz && Math.abs(parseFloat(s.frequency) - currentFreqKhz) < 0.5;
+      card.className = 'dir-card' + (cd.status === 'live' ? ' dir-live' : cd.status === 'soon' ? ' dir-soon' : '') + (isTunedSwl ? ' tuned' : '');
       var statusHtml = cd.label ? '<span class="dir-card-status ' + cd.status + '">' + cd.label + '</span>' : '';
       card.innerHTML = '<div class="dir-card-row"><span class="dir-card-name">' + (s.station || 'Unknown') + '</span>' + statusHtml + '</div>' +
         '<div class="dir-card-detail"><span class="dir-card-freq">' + (s.frequency || '?') + ' kHz</span>' +
@@ -6482,6 +8053,10 @@
       (function(swl) {
         card.addEventListener('click', function() {
           if (!swl.frequency) return;
+          if (vfoLocked) {
+            showToast('VFO Locked — Unlock VFO to change frequency', 2000);
+            return;
+          }
           var mode = (swl.mode || 'AM').toUpperCase();
           if (ws && ws.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'tune', freqKhz: String(swl.frequency), mode: mode }));
@@ -6761,6 +8336,7 @@
   var kiwiRxConnected = false;
   var kiwiConnectedHostE = '';
   var kiwiAudioCtx = null;
+  var kiwiGainNodeE = null;
   var kiwiNextPlayTime = 0;
   var kiwiStationListE = [];
   var kiwiSelectedIdx = 0;
@@ -6910,6 +8486,13 @@
       try {
         // Use default sample rate (44100/48000) — browser resamples from 12kHz
         if (!kiwiAudioCtx) kiwiAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (!kiwiGainNodeE) {
+          // Persistent gain node so TX-mute (VK3AWA) can cut the SDR audio
+          // without tearing down the context.
+          kiwiGainNodeE = kiwiAudioCtx.createGain();
+          kiwiGainNodeE.gain.value = txState ? 0 : 1;
+          kiwiGainNodeE.connect(kiwiAudioCtx.destination);
+        }
         var sr = msg.sampleRate || 12000;
         var pcm = new Float32Array(msg.pcm);
         // Create buffer at the KiwiSDR's native sample rate — browser handles resampling
@@ -6917,7 +8500,7 @@
         buf.getChannelData(0).set(pcm);
         var src = kiwiAudioCtx.createBufferSource();
         src.buffer = buf;
-        src.connect(kiwiAudioCtx.destination);
+        src.connect(kiwiGainNodeE);
         var now = kiwiAudioCtx.currentTime;
         if (kiwiNextPlayTime < now) kiwiNextPlayTime = now;
         src.start(kiwiNextPlayTime);
@@ -7356,6 +8939,1861 @@
 
   // ── End Speakermic ───────────────────────────────────────
 
-  // Auto-connect on page load
-  connect('');
+  // ── SSTV Phone Logic ────────────────────────────────────
+
+  var sstvPhoneRxActive = false;
+  var sstvPhoneTxBar = document.getElementById('sstv-phone-tx-bar');
+  var sstvPhoneTxProgress = document.getElementById('sstv-phone-tx-progress');
+  var sstvPhoneTxTime = document.getElementById('sstv-phone-tx-time');
+  var sstvPhoneHaltBtn = document.getElementById('sstv-phone-halt-btn');
+  var sstvPhoneTxTimer = null;
+  var sstvPhoneTxStart = 0;
+  var sstvPhoneTxDuration = 0;
+
+  if (sstvPhoneHaltBtn) {
+    sstvPhoneHaltBtn.addEventListener('click', function() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'sstv-halt-tx' }));
+      }
+      if (sstvPhoneStatus) { sstvPhoneStatus.textContent = 'HALTing TX...'; sstvPhoneStatus.style.color = '#e94560'; }
+      sstvPhoneStopTxProgress();
+    });
+  }
+
+  function formatSec(s) {
+    var m = Math.floor(s / 60);
+    var sec = Math.floor(s % 60);
+    return m + ':' + (sec < 10 ? '0' : '') + sec;
+  }
+
+  function sstvPhoneStartTxProgress(durationSec) {
+    sstvPhoneTxDuration = durationSec;
+    sstvPhoneTxStart = Date.now();
+    if (sstvPhoneTxBar) sstvPhoneTxBar.style.display = '';
+    if (sstvPhoneTxProgress) sstvPhoneTxProgress.style.width = '0%';
+    if (sstvPhoneTxTime) sstvPhoneTxTime.textContent = '0:00 / ' + formatSec(durationSec);
+    if (sstvPhoneTxTimer) clearInterval(sstvPhoneTxTimer);
+    sstvPhoneTxTimer = setInterval(function() {
+      var elapsed = (Date.now() - sstvPhoneTxStart) / 1000;
+      var pct = sstvPhoneTxDuration > 0 ? Math.min(100, elapsed / sstvPhoneTxDuration * 100) : 0;
+      var remaining = Math.max(0, sstvPhoneTxDuration - elapsed);
+      if (sstvPhoneTxProgress) sstvPhoneTxProgress.style.width = pct + '%';
+      if (sstvPhoneTxTime) sstvPhoneTxTime.textContent = formatSec(elapsed) + ' / ' + formatSec(sstvPhoneTxDuration);
+      if (elapsed >= sstvPhoneTxDuration + 2) sstvPhoneStopTxProgress();
+    }, 500);
+  }
+
+  function sstvPhoneStopTxProgress() {
+    if (sstvPhoneTxTimer) { clearInterval(sstvPhoneTxTimer); sstvPhoneTxTimer = null; }
+    if (sstvPhoneTxBar) sstvPhoneTxBar.style.display = 'none';
+    if (sstvPhoneTxProgress) sstvPhoneTxProgress.style.width = '0%';
+  }
+  var sstvPhoneWfCanvas = document.getElementById('sstv-phone-wf');
+  var sstvPhoneWfCtx = sstvPhoneWfCanvas ? sstvPhoneWfCanvas.getContext('2d') : null;
+  var sstvPhoneWfWrap = document.getElementById('sstv-phone-wf-wrap');
+  var sstvPhoneWfToggle = document.getElementById('sstv-phone-wf-toggle');
+  var sstvPhoneWfVisible = false;
+
+  if (sstvPhoneWfToggle) {
+    sstvPhoneWfToggle.addEventListener('click', function() {
+      sstvPhoneWfVisible = !sstvPhoneWfVisible;
+      if (sstvPhoneWfWrap) sstvPhoneWfWrap.style.display = sstvPhoneWfVisible ? '' : 'none';
+      sstvPhoneWfToggle.style.background = sstvPhoneWfVisible ? 'var(--accent)' : 'transparent';
+      sstvPhoneWfToggle.style.color = sstvPhoneWfVisible ? '#fff' : 'var(--text-dim)';
+    });
+  }
+
+  function sstvPhoneDrawWfLine(bins) {
+    if (!sstvPhoneWfVisible || !sstvPhoneWfCtx || !bins) return;
+    var w = sstvPhoneWfCanvas.width, h = sstvPhoneWfCanvas.height;
+    // Scroll down
+    var imgData = sstvPhoneWfCtx.getImageData(0, 0, w, h);
+    sstvPhoneWfCtx.putImageData(imgData, 0, 1);
+    // Draw new line
+    var lineData = sstvPhoneWfCtx.createImageData(w, 1);
+    var d = lineData.data;
+    var binCount = bins.length;
+    for (var x = 0; x < w; x++) {
+      var bi = Math.floor(x * binCount / w);
+      var v = Math.max(0, Math.min(1, (bins[bi] || 0) / 255));
+      var r, g, b;
+      if (v < 0.2)      { r = 0; g = 0; b = Math.round(v / 0.2 * 180); }
+      else if (v < 0.4) { r = 0; g = Math.round((v-0.2)/0.2*200); b = 180; }
+      else if (v < 0.6) { r = 0; g = 200; b = Math.round(180-(v-0.4)/0.2*180); }
+      else if (v < 0.8) { r = Math.round((v-0.6)/0.2*255); g = 200+Math.round((v-0.6)/0.2*55); b = 0; }
+      else              { r = 255; g = 255; b = Math.round((v-0.8)/0.2*255); }
+      var idx = x * 4;
+      d[idx] = r; d[idx+1] = g; d[idx+2] = b; d[idx+3] = 255;
+    }
+    sstvPhoneWfCtx.putImageData(lineData, 0, 0);
+  }
+
+  var sstvFreqPhone = document.getElementById('sstv-freq-phone');
+  var sstvModePhone = document.getElementById('sstv-mode-phone');
+  var sstvCameraBtn = document.getElementById('sstv-camera-btn');
+  var sstvGalleryPickBtn = document.getElementById('sstv-gallery-pick-btn');
+
+  // Restore saved SSTV decode mode preference (not frequency — radio is source of truth)
+  try {
+    var savedMode = localStorage.getItem('sstv-phone-mode');
+    if (savedMode && sstvModePhone) sstvModePhone.value = savedMode;
+  } catch (e) {}
+
+  // Frequency dropdown — QSY on change + save
+  if (sstvFreqPhone) {
+    sstvFreqPhone.addEventListener('change', function() {
+      var opt = sstvFreqPhone.options[sstvFreqPhone.selectedIndex];
+      // SSTV is USB on all HF bands by convention — never default to LSB here
+      // even if the option somehow lacks an explicit data-mode attribute.
+      var mode = (opt && opt.dataset.mode) || 'USB';
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'tune', freqKhz: sstvFreqPhone.value, mode: mode }));
+      try { localStorage.setItem('sstv-phone-freq', sstvFreqPhone.value); } catch (e) {}
+    });
+  }
+
+  // Mode dropdown — save on change
+  if (sstvModePhone) {
+    sstvModePhone.addEventListener('change', function() {
+      try { localStorage.setItem('sstv-phone-mode', sstvModePhone.value); } catch (e) {}
+    });
+  }
+  var sstvRandomPhoneBtn = document.getElementById('sstv-random-phone-btn');
+  var sstvSendBtn = document.getElementById('sstv-send-btn');
+  var sstvPhoneAddTextBtn = document.getElementById('sstv-phone-add-text');
+  var sstvPhoneTextLayersEl = document.getElementById('sstv-phone-text-layers');
+  var sstvPhoneTextEditor = document.getElementById('sstv-phone-text-editor');
+  var sstvPhoneTplStrip = document.getElementById('sstv-phone-tpl-strip');
+  var sstvPhoneTplSection = document.getElementById('sstv-phone-tpl-section');
+  var sstvFileInput = document.getElementById('sstv-phone-file-input');
+
+  // Text elements — synced from desktop templates/settings, editable on phone
+  var sstvPhoneTexts = [
+    { key: 'cq', label: 'CQ SSTV', x: 8, y: 22, fontSize: 18, bold: true, italic: false, color: '#ffffff', rotation: 0, visible: true },
+    { key: 'call', label: '', x: 8, y: 44, fontSize: 20, bold: true, italic: false, color: '#ffffff', rotation: 0, visible: true },
+    { key: 'grid', label: '', x: 8, y: 66, fontSize: 14, bold: false, italic: false, color: '#ffffff', rotation: 0, visible: true },
+  ];
+  var sstvPhoneSelectedText = null;
+  var sstvPhoneTemplates = [];
+  var sstvPhoneUserTextCount = 0;
+
+  // Load templates + text elements from settings received on auth
+  function sstvPhoneLoadSettings() {
+    if (!echoSettings) return;
+    if (echoSettings.sstvTemplates && echoSettings.sstvTemplates.length) {
+      sstvPhoneTemplates = echoSettings.sstvTemplates;
+    }
+    sstvPhoneRenderTemplates();
+    if (echoSettings.sstvTextElements && echoSettings.sstvTextElements.length) {
+      sstvPhoneTexts = echoSettings.sstvTextElements.map(function(t) {
+        return { key: t.key, label: t.label || '', x: t.x, y: t.y, fontSize: t.fontSize || 14, bold: !!t.bold, italic: !!t.italic, color: t.color || '#ffffff', rotation: t.rotation || 0, visible: t.visible !== false };
+      });
+      sstvPhoneUserTextCount = sstvPhoneTexts.filter(function(t) { return t.key.indexOf('user-') === 0; }).length;
+    }
+    // Fill auto-labels
+    var callEl = sstvPhoneTexts.find(function(t) { return t.key === 'call'; });
+    if (callEl) callEl.label = myCallsign ? 'de ' + myCallsign.toUpperCase() : '';
+    var gridEl = sstvPhoneTexts.find(function(t) { return t.key === 'grid'; });
+    if (gridEl) gridEl.label = phoneGrid ? phoneGrid.toUpperCase() : '';
+    sstvPhoneRenderTextLayers();
+    sstvRenderPhoneCompose();
+  }
+
+  // --- Templates strip ---
+  function sstvPhoneRenderTemplates() {
+    if (!sstvPhoneTplStrip) return;
+    sstvPhoneTplStrip.innerHTML = '';
+    if (sstvPhoneTplSection) sstvPhoneTplSection.style.display = '';
+    if (sstvPhoneTemplates.length === 0) {
+      var empty = document.createElement('div');
+      empty.style.cssText = 'font-size:11px;color:var(--text-dim);padding:16px 4px;';
+      empty.textContent = 'No templates yet — tap + Save to store the current compose.';
+      sstvPhoneTplStrip.appendChild(empty);
+      return;
+    }
+    for (var i = 0; i < sstvPhoneTemplates.length; i++) {
+      (function(idx) {
+        var tpl = sstvPhoneTemplates[idx];
+        var div = document.createElement('div');
+        div.style.cssText = 'position:relative;flex-shrink:0;border:2px solid transparent;border-radius:4px;overflow:hidden;cursor:pointer;';
+        var img = document.createElement('img');
+        img.src = tpl.thumbnail || '';
+        img.style.cssText = 'display:block;height:50px;width:auto;';
+        div.appendChild(img);
+        div.addEventListener('click', function() { sstvPhoneLoadTemplate(idx); });
+        // Long-press (or right-click) to delete
+        var delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.textContent = 'x';
+        delBtn.title = 'Delete template';
+        delBtn.style.cssText = 'position:absolute;top:1px;right:1px;width:16px;height:16px;padding:0;line-height:14px;font-size:11px;border:0;border-radius:8px;background:rgba(0,0,0,0.6);color:#fff;cursor:pointer;';
+        delBtn.addEventListener('click', function(e) {
+          e.stopPropagation();
+          sstvPhoneDeleteTemplate(idx);
+        });
+        div.appendChild(delBtn);
+        sstvPhoneTplStrip.appendChild(div);
+      })(i);
+    }
+  }
+
+  // --- Save current compose as template ---
+  function sstvPhoneSaveTemplate() {
+    if (sstvPhoneTemplates.length >= 12) {
+      if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Max 12 templates — delete one first';
+      return;
+    }
+    if (!sstvPhoneCompose) return;
+    // Thumbnail from the current compose canvas (includes bg + text)
+    var thumbC = document.createElement('canvas');
+    var thumbScale = 70 / sstvPhoneCompose.width;
+    thumbC.width = 70;
+    thumbC.height = Math.round(sstvPhoneCompose.height * thumbScale);
+    thumbC.getContext('2d').drawImage(sstvPhoneCompose, 0, 0, thumbC.width, thumbC.height);
+    var thumbnail = thumbC.toDataURL('image/png');
+    // Background — render the cropped bg only (no text) to a 320x256 canvas so
+    // the phone/desktop can re-apply it without re-running the crop math.
+    var bgDataUrl = null;
+    if (sstvPhoneBg) {
+      var bgC = document.createElement('canvas');
+      bgC.width = 320; bgC.height = 256;
+      var bgCtx = bgC.getContext('2d');
+      var srcW = sstvPhoneBg.width || sstvPhoneBg.naturalWidth || 320;
+      var srcH = sstvPhoneBg.height || sstvPhoneBg.naturalHeight || 256;
+      var fitScale = Math.max(320 / srcW, 256 / srcH);
+      var totalScale = fitScale * sstvPhoneBgZoom;
+      var visW = 320 / totalScale;
+      var visH = 256 / totalScale;
+      var cx = srcW / 2 + sstvPhoneBgPanX;
+      var cy = srcH / 2 + sstvPhoneBgPanY;
+      var sx = Math.max(0, Math.min(srcW - visW, cx - visW / 2));
+      var sy = Math.max(0, Math.min(srcH - visH, cy - visH / 2));
+      bgCtx.drawImage(sstvPhoneBg, sx, sy, visW, visH, 0, 0, 320, 256);
+      bgDataUrl = bgC.toDataURL('image/jpeg', 0.85);
+    }
+    var tpl = {
+      bgParams: null,
+      bgDataUrl: bgDataUrl,
+      texts: sstvPhoneTexts.map(function(t) {
+        return { key: t.key, x: t.x, y: t.y, fontSize: t.fontSize, bold: t.bold, italic: t.italic, color: t.color, rotation: t.rotation || 0, visible: t.visible, label: t.label };
+      }),
+      thumbnail: thumbnail,
+    };
+    sstvPhoneTemplates.push(tpl);
+    sstvPhoneRenderTemplates();
+    // Persist to desktop settings so both sides stay in sync
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'save-settings', settings: { sstvTemplates: sstvPhoneTemplates } }));
+    }
+    if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Template saved (' + sstvPhoneTemplates.length + ')';
+  }
+
+  function sstvPhoneDeleteTemplate(idx) {
+    if (idx < 0 || idx >= sstvPhoneTemplates.length) return;
+    sstvPhoneTemplates.splice(idx, 1);
+    sstvPhoneRenderTemplates();
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'save-settings', settings: { sstvTemplates: sstvPhoneTemplates } }));
+    }
+  }
+
+  var sstvPhoneTplSaveBtn = document.getElementById('sstv-phone-tpl-save');
+  if (sstvPhoneTplSaveBtn) sstvPhoneTplSaveBtn.addEventListener('click', sstvPhoneSaveTemplate);
+
+  function sstvPhoneLoadTemplate(idx) {
+    var tpl = sstvPhoneTemplates[idx];
+    if (!tpl) return;
+    try {
+      // Restore text elements
+      if (Array.isArray(tpl.texts)) {
+        sstvPhoneTexts = tpl.texts.map(function(t) {
+          return { key: t.key, label: t.label || '', x: t.x, y: t.y, fontSize: t.fontSize || 14, bold: !!t.bold, italic: !!t.italic, color: t.color || '#ffffff', rotation: t.rotation || 0, visible: t.visible !== false };
+        });
+      }
+      // Fill auto-labels with current callsign/grid
+      var callEl = sstvPhoneTexts.find(function(t) { return t.key === 'call'; });
+      if (callEl) callEl.label = myCallsign ? 'de ' + myCallsign.toUpperCase() : '';
+      var gridEl = sstvPhoneTexts.find(function(t) { return t.key === 'grid'; });
+      if (gridEl) gridEl.label = phoneGrid ? phoneGrid.toUpperCase() : '';
+      sstvPhoneUserTextCount = sstvPhoneTexts.filter(function(t) { return t.key.indexOf('user-') === 0; }).length;
+      sstvPhoneSelectedText = null;
+      sstvPhoneRenderTextLayers();
+      sstvPhoneHideEditor();
+      // Restore background — render text layers first so the user gets instant
+      // feedback, then update bg asynchronously if it's a data URL.
+      sstvPhoneResetCrop();
+      if (tpl.bgDataUrl) {
+        var img = new Image();
+        img.crossOrigin = 'anonymous';
+        // Paint texts with the (still-old) bg immediately so the user sees the
+        // template took effect. The bg swaps in when the image decodes.
+        sstvRenderPhoneCompose();
+        var applyBg = function() { try { sstvPhoneSetBg(img, true); } catch (e) { console.error('[SSTV] setBg failed:', e); } };
+        var decodeFail = function(err) {
+          console.error('[SSTV] Template bg image failed to load:', err);
+          if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Template bg decode failed';
+        };
+        // Prefer Image.decode() on iOS — onload is unreliable with large data URLs
+        if (typeof img.decode === 'function') {
+          img.src = tpl.bgDataUrl;
+          img.decode().then(applyBg).catch(function(err) {
+            // Fall back to onload in case decode() rejected on an early race
+            img.onload = applyBg;
+            img.onerror = function() { decodeFail(err); };
+          });
+        } else {
+          img.onload = applyBg;
+          img.onerror = function() { decodeFail(new Error('onerror')); };
+          img.src = tpl.bgDataUrl;
+        }
+      } else if (tpl.bgParams) {
+        sstvPhoneGeneratePattern(tpl.bgParams);
+        if (sstvCropBar) sstvCropBar.style.display = 'none';
+        sstvRenderPhoneCompose();
+      } else {
+        // Template has no bg — just repaint with the new text layers
+        sstvRenderPhoneCompose();
+      }
+      if (sstvPhoneStatus) {
+        sstvPhoneStatus.style.color = 'var(--pota)';
+        sstvPhoneStatus.textContent = 'Template ' + (idx + 1) + ' loaded';
+      }
+    } catch (err) {
+      console.error('[SSTV] Template load failed:', err);
+      if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Template load failed: ' + (err && err.message ? err.message : String(err));
+    }
+  }
+
+  // --- Text layer list ---
+  function sstvPhoneRenderTextLayers() {
+    if (!sstvPhoneTextLayersEl) return;
+    sstvPhoneTextLayersEl.innerHTML = '';
+    for (var i = 0; i < sstvPhoneTexts.length; i++) {
+      (function(idx) {
+        var t = sstvPhoneTexts[idx];
+        var row = document.createElement('div');
+        row.style.cssText = 'display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;font-size:13px;cursor:pointer;border:1px solid ' + (t === sstvPhoneSelectedText ? 'var(--accent)' : 'transparent') + ';background:' + (t === sstvPhoneSelectedText ? 'rgba(79,195,247,0.1)' : 'transparent') + ';';
+        // Visibility checkbox
+        var vis = document.createElement('input');
+        vis.type = 'checkbox'; vis.checked = t.visible;
+        vis.style.cssText = 'width:16px;height:16px;';
+        vis.addEventListener('change', function() { t.visible = vis.checked; sstvRenderPhoneCompose(); });
+        row.appendChild(vis);
+        // Color swatch
+        var sw = document.createElement('span');
+        sw.style.cssText = 'width:12px;height:12px;border-radius:2px;border:1px solid rgba(255,255,255,0.2);flex-shrink:0;background:' + (t.color || '#fff') + ';';
+        row.appendChild(sw);
+        // Label
+        var lbl = document.createElement('span');
+        lbl.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--text);';
+        var name = t.key === 'call' ? 'Callsign' : t.key === 'grid' ? 'Grid' : t.key === 'cq' ? 'CQ SSTV' : (t.label || '(empty)');
+        var style = (t.bold ? 'B' : '') + (t.italic ? 'I' : '');
+        lbl.textContent = name + (style ? ' [' + style + ']' : '') + ' ' + t.fontSize + 'px';
+        row.appendChild(lbl);
+        // Delete (user-created only)
+        if (t.key.indexOf('user-') === 0) {
+          var del = document.createElement('button');
+          del.textContent = '\u2715';
+          del.style.cssText = 'background:none;border:none;color:var(--text-dim);cursor:pointer;font-size:14px;padding:0 3px;';
+          del.addEventListener('click', function(e) {
+            e.stopPropagation();
+            sstvPhoneTexts.splice(idx, 1);
+            if (sstvPhoneSelectedText === t) { sstvPhoneSelectedText = null; sstvPhoneHideEditor(); }
+            sstvPhoneRenderTextLayers(); sstvRenderPhoneCompose();
+          });
+          row.appendChild(del);
+        }
+        row.addEventListener('click', function(e) {
+          if (e.target === vis) return;
+          sstvPhoneSelectedText = t;
+          sstvPhoneRenderTextLayers();
+          sstvPhoneShowEditor(t);
+        });
+        sstvPhoneTextLayersEl.appendChild(row);
+      })(i);
+    }
+  }
+
+  // --- Text property editor ---
+  function sstvPhoneShowEditor(t) {
+    if (!sstvPhoneTextEditor) return;
+    sstvPhoneTextEditor.style.display = 'flex';
+    var textIn = document.getElementById('sstv-phone-te-text');
+    var sizeIn = document.getElementById('sstv-phone-te-size');
+    var boldBtn = document.getElementById('sstv-phone-te-bold');
+    var italicBtn = document.getElementById('sstv-phone-te-italic');
+    var colorIn = document.getElementById('sstv-phone-te-color');
+    var isAuto = (t.key === 'call' || t.key === 'grid');
+    textIn.value = isAuto ? '' : t.label;
+    textIn.placeholder = isAuto ? (t.key === 'call' ? 'Callsign (auto)' : 'Grid (auto)') : 'Text...';
+    textIn.disabled = isAuto;
+    textIn.style.opacity = isAuto ? '0.5' : '1';
+    sizeIn.value = t.fontSize;
+    boldBtn.style.background = t.bold ? 'var(--accent)' : 'transparent';
+    boldBtn.style.color = t.bold ? '#000' : 'var(--text-dim)';
+    italicBtn.style.background = t.italic ? 'var(--accent)' : 'transparent';
+    italicBtn.style.color = t.italic ? '#000' : 'var(--text-dim)';
+    colorIn.value = t.color || '#ffffff';
+    // Wire events (remove old listeners by replacing elements)
+    var newText = textIn.cloneNode(true);
+    textIn.parentNode.replaceChild(newText, textIn);
+    newText.addEventListener('input', function() { t.label = newText.value; sstvRenderPhoneCompose(); });
+    var newSize = sizeIn.cloneNode(true);
+    sizeIn.parentNode.replaceChild(newSize, sizeIn);
+    newSize.addEventListener('change', function() { t.fontSize = Math.max(8, Math.min(40, parseInt(newSize.value) || 14)); sstvPhoneRenderTextLayers(); sstvRenderPhoneCompose(); });
+    var newBold = boldBtn.cloneNode(true);
+    boldBtn.parentNode.replaceChild(newBold, boldBtn);
+    newBold.addEventListener('click', function() { t.bold = !t.bold; sstvPhoneShowEditor(t); sstvPhoneRenderTextLayers(); sstvRenderPhoneCompose(); });
+    var newItalic = italicBtn.cloneNode(true);
+    italicBtn.parentNode.replaceChild(newItalic, italicBtn);
+    newItalic.addEventListener('click', function() { t.italic = !t.italic; sstvPhoneShowEditor(t); sstvPhoneRenderTextLayers(); sstvRenderPhoneCompose(); });
+    var newColor = colorIn.cloneNode(true);
+    colorIn.parentNode.replaceChild(newColor, colorIn);
+    newColor.addEventListener('input', function() { t.color = newColor.value; sstvPhoneRenderTextLayers(); sstvRenderPhoneCompose(); });
+  }
+
+  function sstvPhoneHideEditor() {
+    if (sstvPhoneTextEditor) sstvPhoneTextEditor.style.display = 'none';
+  }
+
+  // Add text layer
+  if (sstvPhoneAddTextBtn) {
+    sstvPhoneAddTextBtn.addEventListener('click', function() {
+      sstvPhoneUserTextCount++;
+      var newY = sstvPhoneTexts.length > 0 ? sstvPhoneTexts[sstvPhoneTexts.length - 1].y + 20 : 22;
+      var t = { key: 'user-' + sstvPhoneUserTextCount, label: 'Text', x: 8, y: Math.min(newY, 240), fontSize: 14, bold: false, italic: false, color: '#ffffff', rotation: 0, visible: true };
+      sstvPhoneTexts.push(t);
+      sstvPhoneSelectedText = t;
+      sstvPhoneRenderTextLayers();
+      sstvPhoneShowEditor(t);
+      sstvRenderPhoneCompose();
+    });
+  }
+
+  // --- Canvas touch drag for text repositioning + reply inset ---
+  if (sstvPhoneCompose) {
+    let insetDrag = null; // { ox, oy } when dragging the reply inset
+    sstvPhoneCompose.addEventListener('touchstart', function(e) {
+      var touch = e.touches[0];
+      var rect = sstvPhoneCompose.getBoundingClientRect();
+      var sx = sstvPhoneCompose.width / rect.width;
+      var sy = sstvPhoneCompose.height / rect.height;
+      var mx = (touch.clientX - rect.left) * sx;
+      var my = (touch.clientY - rect.top) * sy;
+      // Reply inset takes hit-test priority — it's drawn on top
+      if (sstvPhoneReplyImage && sstvPhoneReplyInset._drawW) {
+        var ix = sstvPhoneReplyInset._drawX;
+        var iy = sstvPhoneReplyInset._drawY;
+        var iw = sstvPhoneReplyInset._drawW;
+        var ih = sstvPhoneReplyInset._drawH;
+        if (mx >= ix && mx <= ix + iw && my >= iy && my <= iy + ih) {
+          insetDrag = { ox: mx - ix, oy: my - iy };
+          e.preventDefault();
+          return;
+        }
+      }
+      // Hit test text elements
+      for (var i = sstvPhoneTexts.length - 1; i >= 0; i--) {
+        var t = sstvPhoneTexts[i];
+        if (!t.visible || !t.label) continue;
+        sstvPhoneComposeCtx.font = (t.italic ? 'italic ' : '') + (t.bold ? 'bold ' : '') + t.fontSize + 'px sans-serif';
+        var metrics = sstvPhoneComposeCtx.measureText(t.label);
+        if (mx >= t.x && mx <= t.x + metrics.width && my >= t.y - t.fontSize && my <= t.y + 2) {
+          sstvPhoneSelectedText = t;
+          sstvPhoneSelectedText._dragOx = mx - t.x;
+          sstvPhoneSelectedText._dragOy = my - t.y;
+          sstvPhoneRenderTextLayers();
+          sstvPhoneShowEditor(t);
+          e.preventDefault();
+          return;
+        }
+      }
+    }, { passive: false });
+
+    sstvPhoneCompose.addEventListener('touchmove', function(e) {
+      var touch = e.touches[0];
+      var rect = sstvPhoneCompose.getBoundingClientRect();
+      var sx = sstvPhoneCompose.width / rect.width;
+      var sy = sstvPhoneCompose.height / rect.height;
+      var mx = (touch.clientX - rect.left) * sx;
+      var my = (touch.clientY - rect.top) * sy;
+      if (insetDrag) {
+        sstvPhoneReplyInset.x = Math.max(0, Math.min(sstvPhoneCompose.width - sstvPhoneReplyInset._drawW, mx - insetDrag.ox));
+        sstvPhoneReplyInset.y = Math.max(0, Math.min(sstvPhoneCompose.height - sstvPhoneReplyInset._drawH, my - insetDrag.oy));
+        sstvRenderPhoneCompose();
+        e.preventDefault();
+        return;
+      }
+      if (!sstvPhoneSelectedText || !sstvPhoneSelectedText._dragOx) return;
+      sstvPhoneSelectedText.x = Math.max(0, Math.min(sstvPhoneCompose.width - 10, mx - sstvPhoneSelectedText._dragOx));
+      sstvPhoneSelectedText.y = Math.max(sstvPhoneSelectedText.fontSize, Math.min(sstvPhoneCompose.height, my - sstvPhoneSelectedText._dragOy));
+      sstvRenderPhoneCompose();
+      e.preventDefault();
+    }, { passive: false });
+
+    sstvPhoneCompose.addEventListener('touchend', function() {
+      insetDrag = null;
+      if (sstvPhoneSelectedText) delete sstvPhoneSelectedText._dragOx;
+    });
+  }
+
+  // --- Camera ---
+  if (sstvCameraBtn) {
+    sstvCameraBtn.addEventListener('click', async function() {
+      try {
+        if (sstvCameraStream) { sstvCaptureFrame(); return; }
+        sstvCameraStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }
+        });
+        sstvCameraPreview.srcObject = sstvCameraStream;
+        sstvCameraPreview.style.display = 'block';
+        sstvCameraBtn.textContent = 'Capture';
+      } catch (err) {
+        if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Camera error: ' + err.message;
+      }
+    });
+  }
+
+  function sstvCaptureFrame() {
+    if (!sstvCameraStream || !sstvCameraPreview.videoWidth) return;
+    var c = document.createElement('canvas');
+    c.width = sstvCameraPreview.videoWidth; c.height = sstvCameraPreview.videoHeight;
+    c.getContext('2d').drawImage(sstvCameraPreview, 0, 0);
+    sstvCameraStream.getTracks().forEach(function(t) { t.stop(); });
+    sstvCameraStream = null;
+    sstvCameraPreview.style.display = 'none';
+    sstvCameraBtn.textContent = 'Camera';
+    sstvPhoneSetBg(c, true);
+  }
+
+  // --- Image crop/zoom/pan ---
+  var sstvCropBar = document.getElementById('sstv-phone-crop-bar');
+  var sstvZoomLabel = document.getElementById('sstv-phone-zoom-label');
+
+  function sstvPhoneResetCrop() {
+    sstvPhoneBgZoom = 1.0;
+    sstvPhoneBgPanX = 0;
+    sstvPhoneBgPanY = 0;
+    sstvPhoneUpdateCropUI();
+  }
+
+  function sstvPhoneSetBg(imgOrCanvas, showCrop) {
+    sstvPhoneBg = imgOrCanvas;
+    sstvPhoneResetCrop();
+    if (sstvCropBar) sstvCropBar.style.display = showCrop ? 'flex' : 'none';
+    sstvRenderPhoneCompose();
+  }
+
+  // Receive live compose state from desktop POTACAT (background + texts)
+  function sstvPhoneApplyComposeState(msg) {
+    if (msg.texts && Array.isArray(msg.texts)) {
+      sstvPhoneTexts = msg.texts.map(function(t) {
+        return {
+          key: t.key, label: t.label || '',
+          x: t.x, y: t.y, fontSize: t.fontSize || 14,
+          bold: !!t.bold, italic: !!t.italic,
+          color: t.color || '#ffffff', rotation: t.rotation || 0,
+          visible: t.visible !== false,
+        };
+      });
+      sstvPhoneUserTextCount = sstvPhoneTexts.filter(function(t) { return t.key && t.key.indexOf('user-') === 0; }).length;
+      sstvPhoneRenderTextLayers();
+    }
+    if (msg.bgDataUrl) {
+      var img = new Image();
+      img.onload = function() { sstvPhoneSetBg(img, false); };
+      img.src = msg.bgDataUrl;
+    } else {
+      // Desktop has no background currently — keep whatever the phone has
+      sstvRenderPhoneCompose();
+    }
+  }
+
+  function sstvPhoneUpdateCropUI() {
+    if (sstvZoomLabel) sstvZoomLabel.textContent = sstvPhoneBgZoom.toFixed(1) + 'x';
+  }
+
+  // Zoom buttons
+  var zoomInBtn = document.getElementById('sstv-phone-zoom-in');
+  var zoomOutBtn = document.getElementById('sstv-phone-zoom-out');
+  var cropResetBtn = document.getElementById('sstv-phone-crop-reset');
+  if (zoomInBtn) zoomInBtn.addEventListener('click', function() {
+    sstvPhoneBgZoom = Math.min(5.0, sstvPhoneBgZoom + 0.2);
+    sstvPhoneUpdateCropUI(); sstvRenderPhoneCompose();
+  });
+  if (zoomOutBtn) zoomOutBtn.addEventListener('click', function() {
+    sstvPhoneBgZoom = Math.max(0.5, sstvPhoneBgZoom - 0.2);
+    sstvPhoneUpdateCropUI(); sstvRenderPhoneCompose();
+  });
+  if (cropResetBtn) cropResetBtn.addEventListener('click', function() {
+    sstvPhoneResetCrop(); sstvRenderPhoneCompose();
+  });
+
+  // Touch pan on compose canvas (when dragging background, not text)
+  var _bgPanActive = false;
+  var _bgPanLastX = 0, _bgPanLastY = 0;
+
+  if (sstvPhoneCompose) {
+    // Pan starts if touch doesn't hit text — fires after text touchstart handler
+    // Uses a tiny delay so text handler's preventDefault() can claim the touch first
+    sstvPhoneCompose.addEventListener('touchstart', function(e) {
+      if (!sstvPhoneBg || sstvPhoneBgZoom <= 1.0) return;
+      // If text drag is already active, don't start pan
+      if (sstvPhoneSelectedText && sstvPhoneSelectedText._dragOx != null) return;
+      var touch = e.touches[0];
+      _bgPanActive = true;
+      _bgPanLastX = touch.clientX;
+      _bgPanLastY = touch.clientY;
+    }, { passive: true });
+
+    sstvPhoneCompose.addEventListener('touchmove', function(e) {
+      if (!_bgPanActive) return;
+      var touch = e.touches[0];
+      var rect = sstvPhoneCompose.getBoundingClientRect();
+      // Convert screen pixel delta to source image pixel delta
+      var srcW = sstvPhoneBg.width || sstvPhoneBg.naturalWidth || 320;
+      var srcH = sstvPhoneBg.height || sstvPhoneBg.naturalHeight || 256;
+      var baseScale = Math.max(320 / srcW, 256 / srcH);
+      var effectiveScale = baseScale * sstvPhoneBgZoom;
+      // How many source pixels per screen pixel
+      var screenToSrc = 1 / (effectiveScale * (rect.width / 320));
+      var dx = (touch.clientX - _bgPanLastX) * screenToSrc;
+      var dy = (touch.clientY - _bgPanLastY) * screenToSrc;
+      sstvPhoneBgPanX -= dx;
+      sstvPhoneBgPanY -= dy;
+      _bgPanLastX = touch.clientX;
+      _bgPanLastY = touch.clientY;
+      sstvRenderPhoneCompose();
+      e.preventDefault();
+    }, { passive: false });
+
+    sstvPhoneCompose.addEventListener('touchend', function() {
+      _bgPanActive = false;
+    });
+  }
+
+  // --- Photo picker (from phone gallery) ---
+  if (sstvGalleryPickBtn && sstvFileInput) {
+    sstvGalleryPickBtn.addEventListener('click', function() { sstvFileInput.click(); });
+    sstvFileInput.addEventListener('change', function() {
+      var file = sstvFileInput.files && sstvFileInput.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function() {
+        var img = new Image();
+        img.onload = function() { sstvPhoneSetBg(img, true); };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+      sstvFileInput.value = '';
+    });
+  }
+
+  // --- Random pattern ---
+  if (sstvRandomPhoneBtn) {
+    sstvRandomPhoneBtn.addEventListener('click', function() {
+      sstvPhoneGeneratePattern(null);
+      sstvPhoneResetCrop();
+      if (sstvCropBar) sstvCropBar.style.display = 'none'; // patterns don't need crop
+      sstvRenderPhoneCompose();
+    });
+  }
+
+  function sstvPhoneGeneratePattern(params) {
+    var c = document.createElement('canvas');
+    c.width = 320; c.height = 256;
+    var ctx2 = c.getContext('2d');
+    var imgData = ctx2.createImageData(320, 256);
+    var d = imgData.data;
+    // Only plasma params are supported on the phone. For other desktop pattern
+    // types (gradient/waves/geometric), fall back to a random plasma instead
+    // of producing garbage from undefined seed fields.
+    var seed = (params && params.seed && typeof params.seed.f1 === 'number') ? params.seed : null;
+    var f1 = seed ? seed.f1 : 0.02 + Math.random() * 0.04;
+    var f2 = seed ? seed.f2 : 0.02 + Math.random() * 0.04;
+    var f3 = seed ? seed.f3 : 0.01 + Math.random() * 0.03;
+    var p1 = seed ? (seed.p1 || 0) : Math.random() * Math.PI * 2;
+    var p2 = seed ? (seed.p2 || 0) : Math.random() * Math.PI * 2;
+    var p3 = seed ? (seed.p3 || 0) : Math.random() * Math.PI * 2;
+    var hueBase = seed ? seed.hue : Math.random() * 360;
+    for (var y = 0; y < 256; y++) {
+      for (var x = 0; x < 320; x++) {
+        var v = (Math.sin(x * f1 + p1) + Math.sin(y * f2 + p2) + Math.sin((x + y) * f3 + p3)) / 3;
+        var hue = (hueBase + v * 120 + 360) % 360;
+        var sat = 0.7, lit = 0.35 + v * 0.2;
+        var q2 = lit < 0.5 ? lit * (1 + sat) : lit + sat - lit * sat;
+        var pp = 2 * lit - q2;
+        var hh = hue / 360;
+        var rr = hue2rgb(pp, q2, hh + 1/3);
+        var gg = hue2rgb(pp, q2, hh);
+        var bb = hue2rgb(pp, q2, hh - 1/3);
+        var idx = (y * 320 + x) * 4;
+        d[idx] = Math.round(rr * 255); d[idx+1] = Math.round(gg * 255);
+        d[idx+2] = Math.round(bb * 255); d[idx+3] = 255;
+      }
+    }
+    ctx2.putImageData(imgData, 0, 0);
+    sstvPhoneBg = c;
+  }
+
+  function hue2rgb(p, q, t) {
+    if (t < 0) t += 1; if (t > 1) t -= 1;
+    if (t < 1/6) return p + (q - p) * 6 * t;
+    if (t < 1/2) return q;
+    if (t < 2/3) return p + (q - p) * (2/3 - t) * 6;
+    return p;
+  }
+
+  // --- Canvas compose (background + text layers) ---
+  function sstvRenderPhoneCompose() {
+    if (!sstvPhoneComposeCtx) return;
+    var w = 320, h = 256;
+    sstvPhoneCompose.width = w; sstvPhoneCompose.height = h;
+    // Background with zoom/pan
+    if (sstvPhoneBg) {
+      var srcW = sstvPhoneBg.width || sstvPhoneBg.naturalWidth || w;
+      var srcH = sstvPhoneBg.height || sstvPhoneBg.naturalHeight || h;
+      // Base scale: cover-crop
+      var baseScale = Math.max(w / srcW, h / srcH);
+      // Apply user zoom (higher zoom = see less of image = more zoomed in)
+      var effectiveScale = baseScale * sstvPhoneBgZoom;
+      // Source region size (how much of the source image is visible)
+      var sw = w / effectiveScale;
+      var sh = h / effectiveScale;
+      // Center + apply pan offset (clamped to image bounds)
+      var sx = (srcW - sw) / 2 + sstvPhoneBgPanX;
+      var sy = (srcH - sh) / 2 + sstvPhoneBgPanY;
+      // Clamp to source image bounds
+      sx = Math.max(0, Math.min(srcW - sw, sx));
+      sy = Math.max(0, Math.min(srcH - sh, sy));
+      sstvPhoneComposeCtx.drawImage(sstvPhoneBg, sx, sy, sw, sh, 0, 0, w, h);
+    } else {
+      sstvPhoneComposeCtx.fillStyle = '#0a0a18';
+      sstvPhoneComposeCtx.fillRect(0, 0, w, h);
+    }
+    // Text layers
+    for (var i = 0; i < sstvPhoneTexts.length; i++) {
+      var t = sstvPhoneTexts[i];
+      if (!t.visible || !t.label) continue;
+      sstvPhoneComposeCtx.save();
+      sstvPhoneComposeCtx.shadowColor = '#000';
+      sstvPhoneComposeCtx.shadowBlur = 3;
+      sstvPhoneComposeCtx.shadowOffsetX = 1;
+      sstvPhoneComposeCtx.shadowOffsetY = 1;
+      sstvPhoneComposeCtx.fillStyle = t.color || '#ffffff';
+      sstvPhoneComposeCtx.font = (t.italic ? 'italic ' : '') + (t.bold ? 'bold ' : '') + t.fontSize + 'px sans-serif';
+      if (t.rotation) {
+        sstvPhoneComposeCtx.translate(t.x, t.y);
+        sstvPhoneComposeCtx.rotate(t.rotation);
+        sstvPhoneComposeCtx.fillText(t.label, 0, 0);
+      } else {
+        sstvPhoneComposeCtx.fillText(t.label, t.x, t.y);
+      }
+      sstvPhoneComposeCtx.restore();
+    }
+    // PiP reply inset (drawn last so it sits above text)
+    if (sstvPhoneReplyImage && sstvPhoneReplyImage.complete && sstvPhoneReplyImage.naturalWidth > 0) {
+      var insetW = Math.round(w * sstvPhoneReplyInset.scale);
+      var insetH = Math.round(insetW * (sstvPhoneReplyImage.naturalHeight / sstvPhoneReplyImage.naturalWidth));
+      var margin = 8;
+      var ix = sstvPhoneReplyInset.x >= 0 ? sstvPhoneReplyInset.x : w - insetW - margin;
+      var iy = sstvPhoneReplyInset.y >= 0 ? sstvPhoneReplyInset.y : h - insetH - margin;
+      // Cache draw rect so touch handlers can hit-test
+      sstvPhoneReplyInset._drawX = ix;
+      sstvPhoneReplyInset._drawY = iy;
+      sstvPhoneReplyInset._drawW = insetW;
+      sstvPhoneReplyInset._drawH = insetH;
+      sstvPhoneComposeCtx.save();
+      sstvPhoneComposeCtx.shadowColor = 'rgba(0,0,0,0.7)';
+      sstvPhoneComposeCtx.shadowBlur = 4;
+      sstvPhoneComposeCtx.shadowOffsetX = 1;
+      sstvPhoneComposeCtx.shadowOffsetY = 2;
+      sstvPhoneComposeCtx.drawImage(sstvPhoneReplyImage, ix, iy, insetW, insetH);
+      sstvPhoneComposeCtx.shadowColor = 'transparent';
+      sstvPhoneComposeCtx.strokeStyle = '#fff';
+      sstvPhoneComposeCtx.lineWidth = 1.5;
+      sstvPhoneComposeCtx.strokeRect(ix, iy, insetW, insetH);
+      sstvPhoneComposeCtx.restore();
+    }
+  }
+
+  // --- Reply-image helpers -------------------------------------------------
+  function sstvPhoneSetReplyImage(src) {
+    if (!src) return;
+    var img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = function() {
+      sstvPhoneReplyImage = img;
+      sstvPhoneReplyInset.x = -1;
+      sstvPhoneReplyInset.y = -1;
+      sstvPhoneReplyInset.scale = 0.28;
+      sstvRenderPhoneCompose();
+      sstvPhoneUpdateReplyUI();
+    };
+    img.onerror = function() {
+      console.warn('[SSTV] Reply image failed to load');
+    };
+    img.src = src;
+  }
+  function sstvPhoneClearReply() {
+    sstvPhoneReplyImage = null;
+    sstvRenderPhoneCompose();
+    sstvPhoneUpdateReplyUI();
+  }
+  function sstvPhoneUpdateReplyUI() {
+    // Update the SEND button label + visibility of the Clear-reply chip
+    if (sstvSendBtn) {
+      sstvSendBtn.textContent = sstvPhoneReplyImage ? 'REPLY' : 'SEND';
+    }
+    var chip = document.getElementById('sstv-phone-reply-chip');
+    if (sstvPhoneReplyImage) {
+      if (!chip) {
+        chip = document.createElement('button');
+        chip.id = 'sstv-phone-reply-chip';
+        chip.type = 'button';
+        chip.textContent = '↩ Clear reply inset';
+        chip.style.cssText = 'display:block;margin:4px 10px 0;padding:5px 10px;font-size:11px;border:1px solid var(--accent);background:rgba(233,69,96,0.1);color:var(--accent);border-radius:4px;cursor:pointer;';
+        chip.addEventListener('click', sstvPhoneClearReply);
+        var composeCanvas = document.getElementById('sstv-phone-compose');
+        if (composeCanvas && composeCanvas.parentNode) {
+          composeCanvas.parentNode.parentNode.insertBefore(chip, composeCanvas.parentNode.nextSibling);
+        }
+      }
+      chip.style.display = 'block';
+    } else if (chip) {
+      chip.style.display = 'none';
+    }
+  }
+
+  // --- Send ---
+  function sstvPhoneUpdateSendBtn() {
+    if (!sstvSendBtn) return;
+    if (sstvPhoneRxActive) {
+      sstvSendBtn.style.opacity = '0.4';
+      sstvSendBtn.style.pointerEvents = 'none';
+      sstvSendBtn.textContent = 'RX...';
+    } else {
+      sstvSendBtn.style.opacity = '';
+      sstvSendBtn.style.pointerEvents = '';
+      sstvSendBtn.textContent = 'SEND';
+    }
+  }
+
+  if (sstvSendBtn) {
+    sstvSendBtn.addEventListener('click', function() {
+      if (sstvPhoneRxActive) return;
+      sstvRenderPhoneCompose();
+      var dataUrl = sstvPhoneCompose.toDataURL('image/jpeg', 0.9);
+      var modeEl = document.getElementById('sstv-mode-phone');
+      var mode = modeEl ? modeEl.value : 'martin1';
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'sstv-photo', image: dataUrl, mode: mode }));
+      if (sstvPhoneStatus) { sstvPhoneStatus.textContent = 'Sending...'; sstvPhoneStatus.style.color = 'var(--accent)'; }
+    });
+  }
+
+  // --- Gallery fetch from POTACAT ---
+  var sstvPhoneGalleryLoaded = 0;  // how many gallery images loaded so far
+  var sstvPhoneGalleryTotal = 0;   // total images on POTACAT
+  var sstvPhoneDecodeStatus = document.getElementById('sstv-phone-decode-status');
+  var sstvPhoneGalleryCountEl = document.getElementById('sstv-phone-gallery-count');
+  var sstvPhoneLoadMoreBtn = document.getElementById('sstv-phone-load-more');
+
+  // Refresh flag carries between request and response since the server doesn't
+  // echo our request fields back. Set to true for replace-style loads (initial,
+  // reconnect, manual refresh); false for append-style Load More.
+  var sstvPhoneGalleryNextIsRefresh = true;
+
+  function sstvPhoneRequestGallery(limit, offset, isRefresh) {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    sstvPhoneGalleryNextIsRefresh = isRefresh !== false && (offset || 0) === 0;
+    ws.send(JSON.stringify({ type: 'sstv-get-gallery', limit: limit || 10, offset: offset || 0 }));
+  }
+
+  function sstvPhoneHandleGallery(msg) {
+    var images = msg.images || [];
+    sstvPhoneGalleryTotal = msg.total || 0;
+    if (!msg.requestId) {
+      // Refresh (replace) vs Load More (append). Clearing the DOM on refresh
+      // is what makes reconnect pick up images decoded while we were away —
+      // live broadcasts are fire-and-forget and get lost if Safari is asleep.
+      if (sstvPhoneGalleryNextIsRefresh && sstvPhoneGallery) {
+        sstvPhoneGallery.innerHTML = '';
+      }
+      for (var i = 0; i < images.length; i++) {
+        sstvPhoneAddGalleryImage(images[i]);
+      }
+    }
+    sstvPhoneGalleryLoaded = sstvPhoneGallery ? sstvPhoneGallery.children.length : 0;
+    if (sstvPhoneGalleryCountEl) {
+      sstvPhoneGalleryCountEl.textContent = sstvPhoneGalleryLoaded + ' of ' + sstvPhoneGalleryTotal;
+    }
+    if (sstvPhoneLoadMoreBtn) {
+      sstvPhoneLoadMoreBtn.style.display = sstvPhoneGalleryLoaded < sstvPhoneGalleryTotal ? '' : 'none';
+    }
+  }
+
+  function sstvPhoneAddGalleryImage(img) {
+    if (!sstvPhoneGallery) return;
+    // Dedup: if a thumbnail with the same timestamp is already in the DOM
+    // (added by a prior refresh or by the live rx-image broadcast that wrote
+    // this same file), skip — inserting again would duplicate.
+    var ts = String(img.timestamp || 0);
+    if (ts !== '0') {
+      var existing = sstvPhoneGallery.children;
+      for (var ei = 0; ei < existing.length; ei++) {
+        if (existing[ei].dataset.timestamp === ts) return;
+      }
+    }
+    var div = document.createElement('div');
+    div.style.cssText = 'flex-shrink:0;border:1px solid var(--border);border-radius:4px;overflow:hidden;position:relative;cursor:pointer;';
+    var imgEl = document.createElement('img');
+    imgEl.src = img.dataUrl || img.image || '';
+    imgEl.style.cssText = 'display:block;width:120px;height:auto;';
+    div.appendChild(imgEl);
+    var info = document.createElement('div');
+    info.style.cssText = 'position:absolute;bottom:0;left:0;right:0;background:rgba(0,0,0,0.6);font-size:10px;color:#ccc;padding:1px 4px;text-align:center;';
+    var d = img.timestamp ? new Date(img.timestamp) : null;
+    var dateStr = d ? d.toLocaleDateString([], { month: 'numeric', day: 'numeric' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+    info.textContent = (img.mode || '') + ' ' + dateStr;
+    div.appendChild(info);
+    // Reply button — overlays the thumb, taps set this image as PiP reply inset
+    var replyBtn = document.createElement('button');
+    replyBtn.type = 'button';
+    replyBtn.textContent = '↩';
+    replyBtn.title = 'Reply with this image';
+    replyBtn.style.cssText = 'position:absolute;top:2px;right:2px;background:rgba(233,69,96,0.95);color:#fff;border:none;border-radius:3px;font-size:13px;font-weight:700;padding:2px 6px;cursor:pointer;z-index:2;';
+    replyBtn.addEventListener('click', function(e) {
+      e.stopPropagation();
+      sstvPhoneSetReplyImage(img.dataUrl || img.image);
+    });
+    div.appendChild(replyBtn);
+    div.dataset.timestamp = img.timestamp || 0;
+    // Tap to view full size
+    div.addEventListener('click', function() {
+      sstvPhoneViewImage(img.dataUrl || img.image);
+    });
+    // Insert in sorted position (newest first = leftmost)
+    var inserted = false;
+    var children = sstvPhoneGallery.children;
+    for (var ci = 0; ci < children.length; ci++) {
+      if ((img.timestamp || 0) > (parseFloat(children[ci].dataset.timestamp) || 0)) {
+        sstvPhoneGallery.insertBefore(div, children[ci]);
+        inserted = true;
+        break;
+      }
+    }
+    if (!inserted) sstvPhoneGallery.appendChild(div);
+  }
+
+  // Full-size image viewer overlay
+  function sstvPhoneViewImage(src) {
+    if (!src) return;
+    var overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;background:rgba(0,0,0,0.9);z-index:9999;display:flex;flex-direction:column;align-items:center;justify-content:center;';
+    var img = document.createElement('img');
+    img.src = src;
+    img.style.cssText = 'max-width:95%;max-height:85%;image-rendering:pixelated;border-radius:4px;';
+    overlay.appendChild(img);
+    var actions = document.createElement('div');
+    actions.style.cssText = 'display:flex;gap:12px;margin-top:14px;';
+    var replyBtn = document.createElement('button');
+    replyBtn.type = 'button';
+    replyBtn.textContent = '↩ Reply with this';
+    replyBtn.style.cssText = 'padding:10px 18px;font-size:14px;font-weight:700;border:none;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer;';
+    replyBtn.addEventListener('click', function() {
+      sstvPhoneSetReplyImage(src);
+      overlay.remove();
+    });
+    var closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = 'Close';
+    closeBtn.style.cssText = 'padding:10px 18px;font-size:14px;border:1px solid #888;border-radius:6px;background:transparent;color:#fff;cursor:pointer;';
+    closeBtn.addEventListener('click', function() { overlay.remove(); });
+    actions.appendChild(replyBtn);
+    actions.appendChild(closeBtn);
+    overlay.appendChild(actions);
+    // Click on backdrop (not buttons) to close
+    overlay.addEventListener('click', function(e) {
+      if (e.target === overlay || e.target === img) overlay.remove();
+    });
+    document.body.appendChild(overlay);
+  }
+
+  if (sstvPhoneLoadMoreBtn) {
+    sstvPhoneLoadMoreBtn.addEventListener('click', function() {
+      var offset = sstvPhoneGallery ? sstvPhoneGallery.children.length : 0;
+      sstvPhoneRequestGallery(10, offset);
+    });
+  }
+
+  // --- Receive decoded SSTV image (live from POTACAT decoder) ---
+  function sstvPhoneAddRxImage(msg) {
+    if (!sstvPhoneGallery) return;
+    var imgSrc = msg.image || msg.dataUrl || '';
+    if (!imgSrc) return;
+    // Dedup against anything already on screen — same thumbnail could arrive
+    // via both the live broadcast and a gallery refresh that saw the same PNG
+    // on disk. Prefer the server-supplied timestamp so keys match the refresh.
+    var liveTs = String(msg.timestamp || Date.now());
+    var existingKids = sstvPhoneGallery.children;
+    for (var ek = 0; ek < existingKids.length; ek++) {
+      if (existingKids[ek].dataset.timestamp === liveTs) return;
+    }
+    var div = document.createElement('div');
+    div.style.cssText = 'flex-shrink:0;border:2px solid var(--pota);border-radius:4px;overflow:hidden;position:relative;cursor:pointer;';
+    var img = document.createElement('img');
+    img.src = imgSrc;
+    img.style.cssText = 'display:block;width:120px;height:auto;';
+    div.appendChild(img);
+    var info = document.createElement('div');
+    info.style.cssText = 'position:absolute;bottom:0;left:0;right:0;background:rgba(0,0,0,0.6);font-size:10px;color:#ccc;padding:1px 4px;text-align:center;';
+    var now = new Date();
+    info.textContent = 'NEW ' + (msg.mode || '') + ' ' + now.toLocaleDateString([], {month:'numeric',day:'numeric'}) + ' ' + now.toLocaleTimeString([], {hour:'2-digit',minute:'2-digit'});
+    div.appendChild(info);
+    // Reply button on live decode — most valuable placement since this is the
+    // thumbnail users reach for first right after receiving
+    var replyBtn = document.createElement('button');
+    replyBtn.type = 'button';
+    replyBtn.textContent = '↩';
+    replyBtn.title = 'Reply with this image';
+    replyBtn.style.cssText = 'position:absolute;top:2px;right:2px;background:rgba(233,69,96,0.95);color:#fff;border:none;border-radius:3px;font-size:13px;font-weight:700;padding:2px 6px;cursor:pointer;z-index:2;';
+    replyBtn.addEventListener('click', function(e) { e.stopPropagation(); sstvPhoneSetReplyImage(imgSrc); });
+    div.appendChild(replyBtn);
+    div.dataset.timestamp = liveTs;
+    div.addEventListener('click', function() { sstvPhoneViewImage(imgSrc); });
+    sstvPhoneGallery.insertBefore(div, sstvPhoneGallery.firstChild);
+    sstvPhoneGalleryItems.unshift({ src: imgSrc, mode: msg.mode });
+    // Fade the green border after 5 seconds
+    setTimeout(function() { div.style.borderColor = 'var(--border)'; }, 5000);
+    // Update count
+    sstvPhoneGalleryTotal++;
+    sstvPhoneGalleryLoaded = sstvPhoneGallery.children.length;
+    if (sstvPhoneGalleryCountEl) sstvPhoneGalleryCountEl.textContent = sstvPhoneGalleryLoaded + ' of ' + sstvPhoneGalleryTotal;
+    // Show decode status
+    if (sstvPhoneDecodeStatus) {
+      sstvPhoneDecodeStatus.style.display = '';
+      sstvPhoneDecodeStatus.textContent = 'New image decoded!';
+      setTimeout(function() { sstvPhoneDecodeStatus.style.display = 'none'; }, 4000);
+    }
+    if (sstvPhoneStatus) sstvPhoneStatus.textContent = 'Image received';
+  }
+
+  // Load SSTV settings when auth completes
+  // (echoSettings is set earlier in the auth-ok handler)
+  setTimeout(sstvPhoneLoadSettings, 500);
+
+  // ── End SSTV ─────────────────────────────────────────────
+
+  // ===== Full VFO View — opt-in operator interface =====
+  // Mirrors the desktop VFO popout (freq/mode/dial/bands/PTT) on phone screens.
+  // Phase 1: dial + bands + mode picker + PTT. Op info / S-meter / macros TBD.
+  (function setupVfoFullview() {
+    const fullview = document.getElementById('vfo-fullview');
+    const toggleBtn = document.getElementById('vfo-fullview-btn');
+    const backBtn = document.getElementById('vf-back');
+    const vfFreq = document.getElementById('vf-freq');
+    const vfModePill = document.getElementById('vf-mode-pill');
+    const vfFilterPill = document.getElementById('vf-filter-pill');
+    const vfStepPill = document.getElementById('vf-step-pill');
+    const vfPttBtn = document.getElementById('vf-ptt');
+    const vfPttRow = vfPttBtn ? vfPttBtn.parentElement : null;
+    const vfOpCard = document.getElementById('vf-op-card');
+    const vfOpCall = document.getElementById('vf-op-call');
+    const vfOpName = document.getElementById('vf-op-name');
+    const vfOpLoc = document.getElementById('vf-op-loc');
+    const vfOpRef = document.getElementById('vf-op-ref');
+    const vfOpBearing = document.getElementById('vf-op-bearing');
+    const vfOpDupe = document.getElementById('vf-op-dupe');
+    const vfLogBtn = document.getElementById('vf-log-btn');
+    const vfDial = document.getElementById('vf-dial');
+    if (!fullview || !toggleBtn) return;
+
+    let isOpen = false;
+    // Visual rotation of the dial (radians) — accumulates as the user drags so
+    // they can SEE motion. Each ~30° of rotation = one frequency step.
+    let dialRotation = 0;
+
+    function show() {
+      isOpen = true;
+      fullview.classList.remove('hidden');
+      toggleBtn.classList.add('active');
+      renderAll();
+      drawDial();
+    }
+    function hide() {
+      isOpen = false;
+      fullview.classList.add('hidden');
+      toggleBtn.classList.remove('active');
+    }
+
+    toggleBtn.addEventListener('click', () => isOpen ? hide() : show());
+    backBtn.addEventListener('click', hide);
+
+    // VFO Lock button — toggles the global lock state on the desktop host.
+    // The server echoes a vfo-lock-state message back, which drives the UI
+    // update, so desktop and all ECHOCAT clients stay in sync.
+    const vfLockBtn = document.getElementById('vf-lock-btn');
+    if (vfLockBtn) {
+      vfLockBtn.addEventListener('click', () => {
+        const next = !vfoLocked;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'vfo-set-lock', locked: next }));
+        }
+        // Optimistic update so the button responds immediately; the WS echo
+        // from the server will confirm (or correct) it.
+        vfoLocked = next;
+        updateVfoLockUi();
+      });
+      updateVfoLockUi();
+    }
+
+    // --- Render: pull from existing shared state, push to view ---
+    function renderAll() {
+      vfFreq.textContent = currentFreqKhz ? formatFreq(Math.round(currentFreqKhz * 1000)) : '---.---.---';
+      vfModePill.textContent = currentMode || '---';
+      // Filter pill — read from existing CW/SSB filter state if available
+      vfFilterPill.textContent = (typeof currentFilterWidth !== 'undefined' && currentFilterWidth)
+        ? currentFilterWidth + ' Hz' : '--- Hz';
+      vfStepPill.textContent = STEP_SIZES[dpStepIdx] >= 1
+        ? STEP_SIZES[dpStepIdx] + ' kHz'
+        : (STEP_SIZES[dpStepIdx] * 1000) + ' Hz';
+      // Highlight band button matching current frequency
+      const khz = currentFreqKhz ? Math.round(currentFreqKhz) : 0;
+      fullview.querySelectorAll('.vf-band').forEach((btn) => {
+        const bandKhz = parseInt(btn.dataset.khz, 10);
+        // Within ~10% of the band-edge marker counts as "active"
+        const inBand = khz > 0 && Math.abs(khz - bandKhz) < bandKhz * 0.10;
+        btn.classList.toggle('active', inBand);
+      });
+      // Op info — rich card with big call/name + meta + Log button.
+      if (vfOpCard) {
+        if (tunedCallsign) {
+          vfOpCard.classList.remove('vf-op-empty');
+          if (vfOpCall) vfOpCall.textContent = tunedCallsign;
+          if (vfOpName) vfOpName.textContent = tunedOpName || '';
+          // Location: prefer "US-XX" for US ops (matches POTACAT convention),
+          // fall back to country name for DX, then bare state if neither.
+          let loc = '';
+          if (tunedState && /^united states|^usa$/i.test(tunedCountry || '')) {
+            loc = 'US-' + tunedState.toUpperCase();
+          } else if (tunedCountry) {
+            loc = tunedCountry;
+          } else if (tunedState) {
+            loc = tunedState;
+          }
+          if (vfOpLoc) vfOpLoc.textContent = loc;
+          if (vfOpRef) vfOpRef.textContent = tunedRef ? (tunedSig ? `${tunedSig} ${tunedRef}` : tunedRef) : '';
+          if (vfOpBearing) {
+            if (showVfoBearing && typeof tunedBearing === 'number' && isFinite(tunedBearing)) {
+              const b = ((Math.round(tunedBearing) % 360) + 360) % 360;
+              vfOpBearing.textContent = 'Beam: ' + String(b).padStart(3, '0') + '°';
+            } else {
+              vfOpBearing.textContent = '';
+            }
+          }
+          if (vfOpDupe) {
+            if (tunedDupe) {
+              const d = tunedDupe;
+              const parts = [];
+              if (d.timeUtc) parts.push(d.timeUtc.slice(0, 2) + ':' + d.timeUtc.slice(2, 4) + ' UTC');
+              if (d.freqKhz) parts.push((parseFloat(d.freqKhz) / 1000).toFixed(3) + ' MHz');
+              if (d.mode) parts.push(d.mode);
+              vfOpDupe.textContent = 'DUPE';
+              vfOpDupe.title = parts.length ? 'Already worked: ' + parts.join(' · ') : 'Already worked this activation';
+            } else {
+              vfOpDupe.textContent = '';
+              vfOpDupe.title = '';
+            }
+          }
+        } else {
+          vfOpCard.classList.add('vf-op-empty');
+        }
+      }
+      // Hide PTT in non-voice modes (CW/digital) — same logic as main pttBtn.
+      if (vfPttRow) {
+        const mUp = (currentMode || '').toUpperCase();
+        const isVoice = (mUp === 'SSB' || mUp === 'USB' || mUp === 'LSB' ||
+                         mUp === 'FM' || mUp === 'AM' || mUp.startsWith('FREEDV'));
+        vfPttRow.classList.toggle('hidden', !isVoice);
+      }
+    }
+
+    // Draw the jog dial. The HOUSING (outer ring + center label) is fixed; the
+    // tick marks rotate by `dialRotation` so the user sees motion as they spin
+    // it. A bright "indicator notch" marks the 12 o'clock position to make the
+    // rotation obvious even at small angles.
+    function drawDial() {
+      if (!vfDial || !isOpen) return;
+      const ctx = vfDial.getContext('2d');
+      const w = vfDial.width, h = vfDial.height;
+      const cx = w / 2, cy = h / 2, R = w / 2 - 6;
+      ctx.clearRect(0, 0, w, h);
+
+      // Housing (fixed)
+      const grad = ctx.createRadialGradient(cx, cy - R * 0.3, 0, cx, cy, R);
+      grad.addColorStop(0, '#404058');
+      grad.addColorStop(0.7, '#2a2a3a');
+      grad.addColorStop(1, '#1a1a28');
+      ctx.beginPath();
+      ctx.arc(cx, cy, R, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(255,255,255,0.15)';
+      ctx.stroke();
+
+      // Rotating tick marks + finger dimple — drawn in a rotated transform so
+      // the entire pattern visibly spins as the user drags.
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(dialRotation);
+      for (let i = 0; i < 24; i++) {
+        const a = (i / 24) * Math.PI * 2;
+        const r1 = R - 14, r2 = R - 4;
+        ctx.beginPath();
+        ctx.moveTo(r1 * Math.cos(a), r1 * Math.sin(a));
+        ctx.lineTo(r2 * Math.cos(a), r2 * Math.sin(a));
+        ctx.lineWidth = i % 6 === 0 ? 2.5 : 1;
+        ctx.strokeStyle = i % 6 === 0 ? 'rgba(78,204,163,0.85)' : 'rgba(255,255,255,0.35)';
+        ctx.stroke();
+      }
+      // Finger dimple — a darker recessed circle near the edge that ALSO
+      // rotates so it's the most obvious motion cue
+      const dimpleR = R * 0.12;
+      const dimpleOffset = R * 0.6;
+      ctx.beginPath();
+      ctx.arc(0, -dimpleOffset, dimpleR, 0, Math.PI * 2);
+      const dimpleGrad = ctx.createRadialGradient(0, -dimpleOffset - dimpleR * 0.3, 0, 0, -dimpleOffset, dimpleR);
+      dimpleGrad.addColorStop(0, 'rgba(0,0,0,0.55)');
+      dimpleGrad.addColorStop(1, 'rgba(0,0,0,0.15)');
+      ctx.fillStyle = dimpleGrad;
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+      ctx.stroke();
+      ctx.restore();
+
+      // Fixed indicator notch at 12 o'clock — gives the user a reference
+      // point so even small rotations are clearly visible.
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - R - 2);
+      ctx.lineTo(cx - 5, cy - R + 6);
+      ctx.lineTo(cx + 5, cy - R + 6);
+      ctx.closePath();
+      ctx.fillStyle = '#ff5252';
+      ctx.fill();
+
+      // Center label — current step size for context
+      ctx.fillStyle = 'rgba(255,255,255,0.55)';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const stepLabel = STEP_SIZES[dpStepIdx] >= 1
+        ? STEP_SIZES[dpStepIdx] + ' kHz/step'
+        : (STEP_SIZES[dpStepIdx] * 1000) + ' Hz/step';
+      ctx.fillText(stepLabel, cx, cy);
+    }
+
+    // Drag the dial to tune. Each ~30° of rotation = 1 step (matches existing dial).
+    let dragStartAngle = null;
+    let dragAccumRad = 0;
+    function dialAngle(e) {
+      const rect = vfDial.getBoundingClientRect();
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      const t = e.touches ? e.touches[0] : e;
+      return Math.atan2(t.clientY - cy, t.clientX - cx);
+    }
+    function dialStart(e) {
+      e.preventDefault();
+      dragStartAngle = dialAngle(e);
+      dragAccumRad = 0;
+    }
+    function dialMove(e) {
+      if (dragStartAngle == null || !currentFreqKhz) return;
+      e.preventDefault();
+      let a = dialAngle(e);
+      let delta = a - dragStartAngle;
+      // Normalize to (-PI, PI]
+      while (delta > Math.PI) delta -= 2 * Math.PI;
+      while (delta < -Math.PI) delta += 2 * Math.PI;
+      dragAccumRad += delta;
+      dragStartAngle = a;
+      // Visual rotation tracks the cumulative drag so the dial's tick marks
+      // and finger dimple SPIN with the user's finger — without this the dial
+      // looks static even while it's tuning.
+      dialRotation += delta;
+      const stepRad = Math.PI / 6; // 30° per step
+      while (Math.abs(dragAccumRad) >= stepRad) {
+        const dir = dragAccumRad > 0 ? 1 : -1;
+        const step = STEP_SIZES[dpStepIdx];
+        const next = Math.round((currentFreqKhz + dir * step) * 100) / 100;
+        if (next >= 100) dpTune(next);
+        dragAccumRad -= dir * stepRad;
+      }
+      drawDial();
+    }
+    function dialEnd() { dragStartAngle = null; }
+    vfDial.addEventListener('touchstart', dialStart, { passive: false });
+    vfDial.addEventListener('touchmove', dialMove, { passive: false });
+    vfDial.addEventListener('touchend', dialEnd);
+    vfDial.addEventListener('mousedown', dialStart);
+    document.addEventListener('mousemove', (e) => { if (isOpen) dialMove(e); });
+    document.addEventListener('mouseup', dialEnd);
+
+    // --- Pill interactions ---
+    vfFreq.addEventListener('click', () => {
+      // Force the dial-pad's keypad sub-view (the user just tapped a frequency
+      // — they want to type numbers, not see the small jog dial).
+      const dialPad = document.getElementById('dial-pad');
+      const dialPadBackdrop = document.getElementById('dial-pad-backdrop');
+      const dpKeypad = document.getElementById('dp-keypad-view');
+      const dpVfoView = document.getElementById('dp-vfo-view');
+      const dpModeToggle = document.getElementById('dp-mode-toggle');
+      if (dpKeypad) dpKeypad.classList.remove('hidden');
+      if (dpVfoView) dpVfoView.classList.add('hidden');
+      if (dpModeToggle) {
+        dpModeToggle.innerHTML = '&#x25CE;';
+        dpModeToggle.title = 'Switch to VFO dial';
+      }
+      if (dialPad) dialPad.classList.remove('hidden');
+      if (dialPadBackdrop) dialPadBackdrop.classList.remove('hidden');
+    });
+    vfModePill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      // Reuse existing mode picker — just trigger its open logic
+      modeBadge.click();
+    });
+    vfStepPill.addEventListener('click', () => {
+      dpStepIdx = (dpStepIdx + 1) % STEP_SIZES.length;
+      try { localStorage.setItem('echocat-step-idx', dpStepIdx); } catch {}
+      renderAll();
+      drawDial();
+    });
+
+    // --- PTT (delegate to existing pttStart/pttStop so all state stays in sync) ---
+    function vfPttDown(e) { e.preventDefault(); vfPttBtn.classList.add('active'); pttStart(); }
+    function vfPttUp(e) { e.preventDefault(); vfPttBtn.classList.remove('active'); pttStop(); }
+    vfPttBtn.addEventListener('touchstart', vfPttDown, { passive: false });
+    vfPttBtn.addEventListener('touchend', vfPttUp, { passive: false });
+    vfPttBtn.addEventListener('touchcancel', vfPttUp);
+    vfPttBtn.addEventListener('mousedown', vfPttDown);
+    vfPttBtn.addEventListener('mouseup', vfPttUp);
+    vfPttBtn.addEventListener('mouseleave', (e) => { if (vfPttBtn.classList.contains('active')) vfPttUp(e); });
+
+    // --- Band quick-tune ---
+    fullview.querySelectorAll('.vf-band').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const khz = parseInt(btn.dataset.khz, 10);
+        if (khz > 0) dpTune(khz);
+      });
+    });
+
+    // --- Log QSO button — opens the existing log sheet pre-filled from
+    // tuned-spot context. The log-sheet's existing 'log-ok' handler closes
+    // the sheet on success, which leaves the user back in the VFO view.
+    if (vfLogBtn) {
+      vfLogBtn.addEventListener('click', () => {
+        if (!tunedCallsign) return;
+        openLogSheet({
+          callsign: tunedCallsign,
+          freqKhz: currentFreqKhz ? String(Math.round(currentFreqKhz * 10) / 10) : '',
+          mode: currentMode || '',
+          sig: tunedSig || '',
+          sigInfo: tunedRef || '',
+        });
+      });
+    }
+
+    // Re-render whenever the radio state changes — patch updateStatus by
+    // wrapping it. Simpler than wiring 5 separate listeners.
+    const originalUpdateStatus = updateStatus;
+    window._wrappedStatusForVfo = true;
+    // Replace the symbol in the closure isn't easy — instead, use a polling
+    // tick while the view is open. Cheap and avoids touching updateStatus.
+    setInterval(() => { if (isOpen) renderAll(); }, 500);
+
+    // If the split layout was applied before this IIFE bound click handlers,
+    // the initial toggleBtn.click() was a no-op. Re-apply now so a docked
+    // sidebar actually enters open state and its render loop runs.
+    if (typeof window.__echocatApplySplitLayout === 'function') {
+      window.__echocatApplySplitLayout();
+    }
+
+    // Expose renderAll so other IIFEs (notably setupVfoWidgets, and the
+    // beam-heading + dupe toggle change handlers in the Settings overlay)
+    // can request a re-render without sharing this lexical scope.
+    window.__vfRenderAll = renderAll;
+  })();
+  // ===== End Full VFO View =====
+
+  // ===== VFO Widgets (opt-in modular blocks inside the VFO panel) =====
+  // Each widget shows/hides based on settings persisted to localStorage.
+  // Implementations either listen to existing state vars (currentNb, currentAtu,
+  // currentFilterWidth, etc.) and incoming WS messages, or delegate clicks to
+  // the existing rc-* / cw-* / ssb-macro / custom-cat handlers in the Settings
+  // overlay so we don't duplicate complex audio/playback logic.
+  (function setupVfoWidgets() {
+    const VFO_WIDGETS_KEY = 'echocat-vfo-widgets';
+    const WIDGET_IDS = ['meter', 'rigctl', 'filter', 'cw', 'voice', 'customcat', 'profiles'];
+    let widgetState = {};
+    try { widgetState = JSON.parse(localStorage.getItem(VFO_WIDGETS_KEY) || '{}') || {}; } catch { widgetState = {}; }
+
+    function applyVisibility() {
+      WIDGET_IDS.forEach((id) => {
+        const el = document.querySelector(`.vf-widget[data-vf-widget="${id}"]`);
+        if (el) el.classList.toggle('hidden', !widgetState[id]);
+        const tgl = document.getElementById('so-vfw-' + id);
+        if (tgl) {
+          tgl.classList.toggle('active', !!widgetState[id]);
+          tgl.textContent = widgetState[id] ? 'On' : 'Off';
+        }
+      });
+    }
+    function setWidget(id, on) {
+      widgetState[id] = !!on;
+      try { localStorage.setItem(VFO_WIDGETS_KEY, JSON.stringify(widgetState)); } catch {}
+      applyVisibility();
+      // Re-render content for widgets that need a refresh on enable
+      if (on && id === 'voice') renderVfVoice();
+      if (on && id === 'customcat') renderVfCustomCat();
+      if (on && id === 'cw') vfCwSync();
+      if (on && id === 'profiles') renderVfProfiles();
+    }
+
+    // Wire toggles
+    WIDGET_IDS.forEach((id) => {
+      const tgl = document.getElementById('so-vfw-' + id);
+      if (tgl) tgl.addEventListener('click', () => setWidget(id, !widgetState[id]));
+    });
+
+    // ----- Meter widget: S-meter / SWR / TX-power pills -----
+    const vfSmeterPill = document.getElementById('vf-smeter-pill');
+    const vfSwrPill = document.getElementById('vf-swr-pill');
+    const vfPwrPill = document.getElementById('vf-pwr-pill');
+    function vfSetMeter(val) {
+      if (!vfSmeterPill) return;
+      const color = val < 80 ? '#4ecca3' : val < 160 ? '#ffd740' : '#e94560';
+      vfSmeterPill.style.color = color;
+      vfSmeterPill.textContent = val <= 120
+        ? 'S' + Math.round(val * 9 / 120)
+        : 'S9+' + Math.round((val - 120) * 60 / 135);
+    }
+    function vfSetSwr(swr) {
+      if (!vfSwrPill || swr <= 0) return;
+      const color = swr <= 1.5 ? '#4ecca3' : swr <= 2.0 ? '#ffd740' : swr <= 3.0 ? '#f0a500' : '#e94560';
+      vfSwrPill.style.color = color;
+      vfSwrPill.textContent = swr < 10 ? swr.toFixed(1) : '>10';
+    }
+    function vfSetPwr(w) {
+      if (!vfPwrPill) return;
+      vfPwrPill.textContent = w >= 100 ? Math.round(w) + 'W' : (+w).toFixed(1) + 'W';
+    }
+    // Expose update functions on window so the existing locally-declared
+    // updateEcho* functions (which run in the IIFE's lexical scope and can't
+    // be reassigned from out here) can call us via explicit hooks. The
+    // hooks are added inline at the call sites in the main handler/update
+    // functions — see updateEchoSmeter / updateEchoSwr / updateEchoPower.
+    window.__vfSetMeter = vfSetMeter;
+    window.__vfSetSwr = vfSetSwr;
+    window.__vfSetPwr = vfSetPwr;
+    // window.__vfRenderAll is set from inside setupVfoFullview where
+    // renderAll lives — referencing it here was a ReferenceError that
+    // halted the whole IIFE before the spots panel finished setting up
+    // (KK4DF / KM4CFT v1.5.7 "table won't load" reports).
+
+    // ----- Rig-control widget: ATU / NB toggles + Rig On/Off + RF Gain / TX Power sliders -----
+    const vfAtuBtn = document.getElementById('vf-atu-btn');
+    const vfNbBtn = document.getElementById('vf-nb-btn');
+    const vfPowerOnBtn = document.getElementById('vf-power-on-btn');
+    const vfPowerOffBtn = document.getElementById('vf-power-off-btn');
+    const vfRfGainSlider = document.getElementById('vf-rfgain-slider');
+    const vfRfGainVal = document.getElementById('vf-rfgain-val');
+    const vfTxPowerSlider = document.getElementById('vf-txpower-slider');
+    const vfTxPowerVal = document.getElementById('vf-txpower-val');
+    if (vfAtuBtn) vfAtuBtn.addEventListener('click', () => { if (rcAtuBtn) rcAtuBtn.click(); });
+    if (vfNbBtn) vfNbBtn.addEventListener('click', () => { if (rcNbBtn) rcNbBtn.click(); });
+    if (vfPowerOnBtn) vfPowerOnBtn.addEventListener('click', () => {
+      sendToServer({ type: 'rig-control', data: { action: 'power-on' } });
+    });
+    if (vfPowerOffBtn) vfPowerOffBtn.addEventListener('click', () => {
+      sendToServer({ type: 'rig-control', data: { action: 'power-off' } });
+    });
+    if (vfRfGainSlider) {
+      vfRfGainSlider.addEventListener('input', () => {
+        vfRfGainVal.textContent = vfRfGainSlider.value;
+        if (rcRfGainSlider) {
+          rcRfGainSlider.value = vfRfGainSlider.value;
+          if (gainNode) {} // no-op; mirroring just for display
+        }
+      });
+      vfRfGainSlider.addEventListener('change', () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'set-rfgain', value: parseInt(vfRfGainSlider.value, 10) }));
+        }
+      });
+    }
+    if (vfTxPowerSlider) {
+      vfTxPowerSlider.addEventListener('input', () => {
+        vfTxPowerVal.textContent = vfTxPowerSlider.value;
+      });
+      vfTxPowerSlider.addEventListener('change', () => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'set-txpower', value: parseInt(vfTxPowerSlider.value, 10) }));
+        }
+      });
+    }
+
+    // ----- Filter widget: BW stepper -----
+    const vfBwLabel = document.getElementById('vf-bw-label');
+    const vfBwDn = document.getElementById('vf-bw-dn');
+    const vfBwUp = document.getElementById('vf-bw-up');
+    if (vfBwDn) vfBwDn.addEventListener('click', () => { if (rcBwDn) rcBwDn.click(); });
+    if (vfBwUp) vfBwUp.addEventListener('click', () => { if (rcBwUp) rcBwUp.click(); });
+
+    // ----- CW widget: WPM stepper + text-to-send input -----
+    const vfCwWpm = document.getElementById('vf-cw-wpm');
+    const vfCwWpmDn = document.getElementById('vf-cw-wpm-dn');
+    const vfCwWpmUp = document.getElementById('vf-cw-wpm-up');
+    const vfCwInput = document.getElementById('vf-cw-input');
+    const vfCwSend = document.getElementById('vf-cw-send');
+    if (vfCwWpmDn) vfCwWpmDn.addEventListener('click', () => { if (cwWpmDn) cwWpmDn.click(); vfCwSync(); });
+    if (vfCwWpmUp) vfCwWpmUp.addEventListener('click', () => { if (cwWpmUp) cwWpmUp.click(); vfCwSync(); });
+    if (vfCwSend) vfCwSend.addEventListener('click', () => {
+      const t = vfCwInput.value.trim();
+      if (t) { sendCwText(t); vfCwInput.value = ''; }
+    });
+    if (vfCwInput) vfCwInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); vfCwSend.click(); }
+    });
+    function vfCwSync() {
+      if (vfCwWpm && typeof cwWpm === 'number') vfCwWpm.textContent = cwWpm + ' wpm';
+    }
+
+    // ----- Voice macros: mirror buttons from the Settings overlay's row -----
+    const vfVoiceRow = document.getElementById('vf-voice-row');
+    function renderVfVoice() {
+      if (!vfVoiceRow) return;
+      vfVoiceRow.innerHTML = '';
+      const src = document.getElementById('ssb-macro-row');
+      if (!src) return;
+      Array.from(src.querySelectorAll('button')).forEach((srcBtn) => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vf-macro-btn';
+        btn.textContent = srcBtn.textContent;
+        btn.title = srcBtn.title || '';
+        if (srcBtn.style.opacity && parseFloat(srcBtn.style.opacity) < 1) btn.classList.add('empty');
+        btn.addEventListener('click', () => srcBtn.click());
+        vfVoiceRow.appendChild(btn);
+      });
+    }
+
+    // ----- Custom CAT: mirror buttons from the Settings overlay's row -----
+    const vfCustomCatRow = document.getElementById('vf-customcat-row');
+    function renderVfCustomCat() {
+      if (!vfCustomCatRow) return;
+      vfCustomCatRow.innerHTML = '';
+      const src = document.getElementById('rc-custom-cat-btns');
+      if (!src) return;
+      Array.from(src.querySelectorAll('button')).forEach((srcBtn) => {
+        const name = (srcBtn.textContent || '').trim();
+        if (!name) return;
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'vf-macro-btn';
+        btn.textContent = name;
+        btn.addEventListener('click', () => srcBtn.click());
+        vfCustomCatRow.appendChild(btn);
+      });
+    }
+
+    // ----- Hook exports -----
+    // Expose VFO widget update entrypoints for the existing in-scope
+    // functions (updateRigControls / updateEchoSwr / updateEchoPower /
+    // renderSsbMacros / renderCustomCatButtons) to call via explicit hook
+    // invocations. Adding hook calls at the call sites is more reliable than
+    // monkey-patching across the IIFE boundary.
+    window.__vfUpdateRig = function(s) {
+      if (s.nb !== undefined && vfNbBtn) vfNbBtn.classList.toggle('active', s.nb);
+      if (s.atu !== undefined && vfAtuBtn) vfAtuBtn.classList.toggle('active', s.atu);
+      if (s.filterWidth !== undefined && vfBwLabel) vfBwLabel.textContent = 'Filter ' + (typeof formatBw === 'function' ? formatBw(s.filterWidth) : s.filterWidth);
+      if (s.rfgain !== undefined && vfRfGainSlider) {
+        vfRfGainSlider.value = s.rfgain;
+        if (vfRfGainVal) vfRfGainVal.textContent = s.rfgain;
+      }
+      if (s.txpower !== undefined && vfTxPowerSlider) {
+        vfTxPowerSlider.value = s.txpower;
+        if (vfTxPowerVal) vfTxPowerVal.textContent = s.txpower;
+      }
+    };
+    window.__vfRenderVoiceMacros = renderVfVoice;
+    window.__vfRenderCustomCat = renderVfCustomCat;
+    window.__vfSyncCw = vfCwSync;
+
+    // ----- Profiles widget: bidirectional sync with desktop VFO popout -----
+    // Profiles live in `settings.vfoProfiles` on the desktop. The desktop
+    // pushes the current list via { type: 'vfo-profiles', profiles } on
+    // auth-ok and on every change. The phone sends edits back via
+    // { type: 'vfo-profiles-update', profiles } — the desktop saves to
+    // settings and broadcasts back so both UIs stay in sync.
+    let vfoProfiles = [];
+    const vfProfileList = document.getElementById('vf-profile-list');
+    const vfProfileNameInput = document.getElementById('vf-profile-name');
+    const vfProfileSaveBtn = document.getElementById('vf-profile-save');
+
+    function renderVfProfiles() {
+      if (!vfProfileList) return;
+      if (!vfoProfiles.length) {
+        vfProfileList.innerHTML = '<div class="vf-profile-empty">No profiles. Tune somewhere, name it, tap Save.</div>';
+        return;
+      }
+      vfProfileList.innerHTML = '';
+      vfoProfiles.forEach((p, i) => {
+        const item = document.createElement('div');
+        item.className = 'vf-profile-item';
+        const freqMhz = p.freqKhz ? (p.freqKhz / 1000).toFixed(3) : '?';
+        const detail = freqMhz + ' MHz ' + (p.mode || '') + (p.filterWidth ? ' BW:' + p.filterWidth : '');
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'vf-profile-item-name';
+        nameSpan.textContent = p.name || '(unnamed)';
+        const detailSpan = document.createElement('span');
+        detailSpan.className = 'vf-profile-item-detail';
+        detailSpan.textContent = detail;
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'vf-profile-item-edit';
+        editBtn.title = 'Rename';
+        editBtn.innerHTML = '&#x270E;';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'vf-profile-item-del';
+        delBtn.title = 'Delete';
+        delBtn.textContent = '×';
+        item.appendChild(nameSpan);
+        item.appendChild(detailSpan);
+        item.appendChild(editBtn);
+        item.appendChild(delBtn);
+        item.addEventListener('click', (e) => {
+          if (e.target === delBtn || e.target === editBtn) return;
+          if (item.classList.contains('editing')) return;
+          applyProfile(p);
+        });
+        editBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          beginVfProfileRename(item, nameSpan, p, i);
+        });
+        delBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          vfoProfiles.splice(i, 1);
+          renderVfProfiles();
+          pushProfilesToDesktop();
+        });
+        vfProfileList.appendChild(item);
+      });
+    }
+
+    // Inline rename — same pattern as the desktop popout. Replace the name
+    // span with an input, commit on blur/Enter, cancel on Esc. Tap-to-apply
+    // is suppressed via the .editing class so an accidental tap during edit
+    // doesn't immediately tune.
+    function beginVfProfileRename(item, nameEl, profile, index) {
+      if (item.classList.contains('editing')) return;
+      item.classList.add('editing');
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.className = 'vf-profile-item-name-edit';
+      input.value = profile.name || '';
+      input.maxLength = 64;
+      nameEl.replaceWith(input);
+      input.focus();
+      input.select();
+      let committed = false;
+      const finish = (commit) => {
+        if (committed) return;
+        committed = true;
+        const newName = (input.value || '').trim();
+        if (commit && newName && newName !== profile.name) {
+          vfoProfiles[index] = Object.assign({}, profile, { name: newName });
+          renderVfProfiles();
+          pushProfilesToDesktop();
+        } else {
+          renderVfProfiles();
+        }
+      };
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+        else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      });
+      input.addEventListener('blur', () => finish(true));
+    }
+
+    function applyProfile(p) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      // Desktop's apply path tunes to freq+mode then sets a generic
+      // filter width. We piggy-back on the existing tune message and add
+      // a separate apply-vfo-profile message that the desktop dispatches
+      // through its existing applyProfile equivalent.
+      ws.send(JSON.stringify({
+        type: 'apply-vfo-profile',
+        profile: { name: p.name, freqKhz: p.freqKhz, mode: p.mode, filterWidth: p.filterWidth },
+      }));
+    }
+
+    function pushProfilesToDesktop() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: 'vfo-profiles-update', profiles: vfoProfiles }));
+    }
+
+    if (vfProfileSaveBtn) {
+      vfProfileSaveBtn.addEventListener('click', () => {
+        const name = (vfProfileNameInput && vfProfileNameInput.value || '').trim();
+        if (!name) {
+          if (vfProfileNameInput) vfProfileNameInput.focus();
+          return;
+        }
+        // Snapshot current VFO state. currentFilterWidth may be 0 if the rig
+        // hasn't reported one yet — store undefined in that case so apply
+        // doesn't attempt to set a 0-Hz filter.
+        const freqKhz = currentFreqHz ? Math.round(currentFreqHz / 1000) : 0;
+        if (!freqKhz) return;
+        vfoProfiles.push({
+          name, freqKhz,
+          mode: currentMode || '',
+          filterWidth: currentFilterWidth > 0 ? currentFilterWidth : undefined,
+        });
+        if (vfProfileNameInput) vfProfileNameInput.value = '';
+        renderVfProfiles();
+        pushProfilesToDesktop();
+      });
+    }
+
+    // Expose hook so the WS message dispatcher (declared earlier) can hand
+    // us new profile lists arriving from the desktop.
+    window.__vfReceiveProfiles = function(list) {
+      vfoProfiles = Array.isArray(list) ? list.slice() : [];
+      renderVfProfiles();
+    };
+
+    // First paint
+    applyVisibility();
+    vfCwSync();
+    if (widgetState.voice) renderVfVoice();
+    if (widgetState.customcat) renderVfCustomCat();
+    if (widgetState.profiles) renderVfProfiles();
+  })();
+  // ===== End VFO Widgets =====
+
+  // --- Popout bootstrap (view=<tab>) ---
+  // Popout windows don't authenticate or open a WebSocket. They mirror the
+  // main tab's state over BroadcastChannel, and post user actions back as
+  // { kind: 'forward', ... } for the main tab to forward on the real WS.
+  function bootstrapPopout() {
+    // Reveal main UI without auth.
+    connectScreen.classList.add('hidden');
+    mainUI.classList.remove('hidden');
+
+    const popoutBanner = document.getElementById('popout-banner');
+    const popoutFreq = document.getElementById('popout-freq');
+    const popoutModeEl = document.getElementById('popout-mode');
+    const popoutMsg = document.getElementById('popout-msg');
+    if (popoutBanner) popoutBanner.classList.remove('hidden');
+
+    function setStatus(connected, message) {
+      if (!popoutBanner) return;
+      popoutBanner.classList.toggle('disconnected', !connected);
+      if (popoutMsg) popoutMsg.textContent = message || (connected ? '' : 'Disconnected from main window');
+    }
+
+    function setVfo(freqKhz, modeStr) {
+      if (popoutFreq && freqKhz) popoutFreq.textContent = formatFreq(freqKhz * 1000);
+      if (popoutModeEl && modeStr) popoutModeEl.textContent = modeStr;
+    }
+
+    // Initialize Leaflet the same way switchTab('map') does for the main window.
+    if (popoutView === 'map') {
+      spotMap = L.map('spot-map', {
+        zoomControl: true,
+        maxBounds: [[-85, -300], [85, 300]],
+        maxBoundsViscosity: 1.0,
+        minZoom: 2,
+      }).setView([39.8, -98.5], 4);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OSM',
+        className: 'dark-tiles',
+        noWrap: true,
+      }).addTo(spotMap);
+      // Give CSS a tick to settle, then ask Leaflet to remeasure.
+      // Do it several times — Leaflet needs the container size to be accurate
+      // at the moment renderMapSpots() runs, and initial layout in popouts is
+      // sometimes reported as 0x0 on the first RAF.
+      const remeasure = () => { try { spotMap.invalidateSize(); } catch {} };
+      requestAnimationFrame(remeasure);
+      setTimeout(remeasure, 100);
+      setTimeout(remeasure, 500);
+      window.addEventListener('resize', remeasure);
+    }
+
+    // Open BroadcastChannel and hook handlers.
+    try { bc = new BroadcastChannel('echocat'); } catch {
+      setStatus(false, 'BroadcastChannel unavailable in this browser');
+      return;
+    }
+
+    let snapshotReceived = false;
+    bc.addEventListener('message', (ev) => {
+      const m = ev.data;
+      if (!m || !m.kind) return;
+      switch (m.kind) {
+        case 'state-snapshot':
+          snapshotReceived = true;
+          setStatus(m.online !== false, '');
+          spots = Array.isArray(m.spots) ? m.spots : [];
+          if (m.currentFreqKhz != null) currentFreqKhz = m.currentFreqKhz;
+          if (typeof m.phoneGrid === 'string') phoneGrid = m.phoneGrid;
+          if (typeof m.distUnit === 'string') distUnit = m.distUnit;
+          setVfo(currentFreqKhz, m.mode || '');
+          console.log('[BC popout] state-snapshot', spots.length, 'spots, vfo=', currentFreqKhz);
+          if (popoutView === 'map' && spotMap) { try { spotMap.invalidateSize(); } catch {} ; renderMapSpots(); }
+          break;
+        case 'spots':
+          spots = Array.isArray(m.data) ? m.data : [];
+          console.log('[BC popout] spots pushed:', spots.length);
+          if (popoutView === 'map' && spotMap) renderMapSpots();
+          break;
+        case 'vfo':
+          if (m.freqKhz != null) currentFreqKhz = m.freqKhz;
+          setVfo(currentFreqKhz, m.mode || '');
+          break;
+        case 'connection':
+          setStatus(!!m.online, m.online ? '' : (m.reason === 'kicked' ? 'Main window lost connection' : 'Main window disconnected'));
+          break;
+        case 'main-closing':
+          setStatus(false, 'Main window closed — reopen POTACAT Remote to resync');
+          break;
+      }
+    });
+
+    // Say hello — the main window (if open) responds with a state-snapshot.
+    // Retry every 2s until a snapshot arrives so the popout auto-recovers if
+    // the main tab was opened after the popout.
+    const sayHello = () => {
+      try { bc.postMessage({ kind: 'hello', view: popoutView, id: _popoutClientId }); } catch {}
+    };
+    sayHello();
+    const helloTimer = setInterval(() => {
+      if (snapshotReceived) { clearInterval(helloTimer); return; }
+      sayHello();
+    }, 2000);
+    // After ~1.5s with no snapshot, surface the "open main first" hint.
+    setTimeout(() => {
+      if (!snapshotReceived) setStatus(false, 'Waiting for main POTACAT Remote window…');
+    }, 1500);
+  }
+
+  // Auto-connect on page load (or bootstrap popout view)
+  if (isPopout) {
+    bootstrapPopout();
+  } else {
+    connect('');
+  }
 })();

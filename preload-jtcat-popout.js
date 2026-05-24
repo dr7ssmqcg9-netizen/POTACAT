@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('api', {
   jtcatSetRxFreq: (hz) => ipcRenderer.send('jtcat-set-rx-freq', hz),
   jtcatEnableTx: (enabled) => ipcRenderer.send('jtcat-enable-tx', enabled),
   jtcatHaltTx: () => ipcRenderer.send('jtcat-halt-tx'),
+  jtcatTuneToggle: () => ipcRenderer.send('jtcat-tune-toggle'),
   jtcatSetTxMsg: (text) => ipcRenderer.send('jtcat-set-tx-msg', text),
   jtcatSetTxSlot: (slot) => ipcRenderer.send('jtcat-set-tx-slot', slot),
   jtcatSetTxGain: (level) => ipcRenderer.send('jtcat-set-tx-gain', level),
@@ -27,7 +28,12 @@ contextBridge.exposeInMainWorld('api', {
   onJtcatStatus: (cb) => ipcRenderer.on('jtcat-status', (_e, data) => cb(data)),
   onJtcatTxAudio: (cb) => ipcRenderer.on('jtcat-tx-audio', (_e, data) => cb(data)),
   onJtcatTxStatus: (cb) => ipcRenderer.on('jtcat-tx-status', (_e, data) => cb(data)),
+  onJtcatTuneState: (cb) => ipcRenderer.on('jtcat-tune-state', (_e, data) => cb(data)),
   onRestartPopoutAudio: (cb) => ipcRenderer.on('restart-popout-audio', () => cb()),
+  // VITA-49 dax_rx frames forwarded from main when on "SmartSDR Direct" —
+  // the pop-out builds a synthetic MediaStream from these to drive its
+  // waterfall, same as the main window does. K3SBP 2026-05-14.
+  onJtcatVita49Audio: (cb) => ipcRenderer.on('jtcat-vita49-audio', (_e, frame) => cb(frame)),
   onJtcatQsoState: (cb) => ipcRenderer.on('jtcat-qso-state', (_e, data) => cb(data)),
   onJtcatQsoLogged: (cb) => ipcRenderer.on('jtcat-qso-logged', (_e, data) => cb(data)),
   onCatStatus: (cb) => ipcRenderer.on('cat-status', (_e, s) => cb(s)),
@@ -52,6 +58,10 @@ contextBridge.exposeInMainWorld('api', {
   qrzLookup: (callsign) => ipcRenderer.invoke('qrz-lookup', callsign),
   // Theme
   onPopoutTheme: (cb) => ipcRenderer.on('jtcat-popout-theme', (_e, theme) => cb(theme)),
+  // Spot-list highlight — receives the currently-visible POTA/WWFF callsigns
+  // from the main renderer so JTCAT can color-match decode rows that match
+  // what's in the filtered spot table.
+  onJtcatSpotsHighlight: (cb) => ipcRenderer.on('jtcat-spots-highlight', (_e, data) => cb(data)),
   // Focus main window (for QSO editing)
   focusMain: () => ipcRenderer.send('jtcat-popout-focus-main'),
   // Window controls

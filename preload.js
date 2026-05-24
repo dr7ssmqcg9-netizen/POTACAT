@@ -1,18 +1,59 @@
 const { contextBridge, ipcRenderer, shell, webFrame } = require('electron');
 
+// Note: preload runs sandboxed (Electron default with contextIsolation +
+// nodeIntegration:false). Only the `electron` module is requireable —
+// Node built-ins like `path`, `fs`, `http` are NOT available here. Anything
+// that needs those has to live in main and reach the renderer via IPC.
+
 contextBridge.exposeInMainWorld('api', {
   platform: process.platform,
   openExternal: (url) => ipcRenderer.send('open-external', url),
+  copyToClipboard: (text) => ipcRenderer.invoke('copy-to-clipboard', text),
   onSpots: (cb) => ipcRenderer.on('spots', (_e, data) => cb(data)),
   onSpotsError: (cb) => ipcRenderer.on('spots-error', (_e, msg) => cb(msg)),
   onCatStatus: (cb) => ipcRenderer.on('cat-status', (_e, s) => cb(s)),
   tune: (frequency, mode, bearing, slicePort) => ipcRenderer.send('tune', { frequency, mode, bearing, slicePort }),
   onTuneBlocked: (cb) => ipcRenderer.on('tune-blocked', (_e, msg) => cb(msg)),
+  onSmartSdrUnreachable: (cb) => ipcRenderer.on('smartsdr-unreachable', (_e, data) => cb(data)),
+  onExternalAtuStart: (cb) => ipcRenderer.on('external-atu-start', (_e, d) => cb(d)),
+  onExternalAtuComplete: (cb) => ipcRenderer.on('external-atu-complete', () => cb()),
+  externalAtuCancel: () => ipcRenderer.send('external-atu-cancel'),
   rotateTo: (azimuth) => ipcRenderer.send('rotate-to', azimuth),
   refresh: () => ipcRenderer.send('refresh'),
+  getSdrDirectory: () => ipcRenderer.invoke('get-sdr-directory'),
+  // ECHOCAT mobile-app pairing
+  echocatCreatePairingQr: (opts) => ipcRenderer.invoke('echocat-create-pairing-qr', opts || {}),
+  echocatListPairedDevices: () => ipcRenderer.invoke('echocat-list-paired-devices'),
+  echocatRevokeDevice: (deviceId) => ipcRenderer.invoke('echocat-revoke-device', deviceId),
+  echocatTailscaleStatus: () => ipcRenderer.invoke('echocat-tailscale-status'),
+  echocatIssueTailscaleCert: () => ipcRenderer.invoke('echocat-issue-tailscale-cert'),
+  echocatPickFile: (opts) => ipcRenderer.invoke('echocat-pick-file', opts || {}),
+  echocatRestartAudio: () => ipcRenderer.invoke('echocat-restart-audio'),
+  // --- ALSA bridge (Linux-only; resolves false / [] on Win+Mac) ----------
+  // Exposed for Linux SDR users who need to pick raw hw:/plughw: subdevices
+  // that Chromium's enumerateDevices hides. The capture flow is opt-in: the
+  // renderer's audio-device dropdown merges these entries in alongside the
+  // browser's list, and the consumer (FT8/SSTV/ECHOCAT mic) starts a session
+  // when the user actually picks one.
+  alsaAvailable: () => ipcRenderer.invoke('alsa-available'),
+  alsaListDevices: () => ipcRenderer.invoke('alsa-list-devices'),
+  alsaLoadError: () => ipcRenderer.invoke('alsa-load-error'),
+  alsaStartCapture: (opts) => ipcRenderer.invoke('alsa-start-capture', opts || {}),
+  alsaStopCapture: (sessionId) => ipcRenderer.invoke('alsa-stop-capture', sessionId),
+  onAlsaAudioChunk: (channel, cb) => {
+    // Multi-session: caller passes the channel name returned from
+    // alsaStartCapture so concurrent streams demux cleanly. Returns a
+    // function the caller invokes to unsubscribe (no leaks across stops).
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on(channel, handler);
+    return () => ipcRenderer.removeListener(channel, handler);
+  },
+  onEchocatPairedDevices: (cb) => ipcRenderer.on('echocat-paired-devices', (_e, list) => cb(list)),
+  pairPopoutOpen: () => ipcRenderer.send('pair-popout-open'),
   getSettings: () => ipcRenderer.invoke('get-settings'),
   getRigModels: () => ipcRenderer.invoke('get-rig-models'),
   saveSettings: (s) => ipcRenderer.invoke('save-settings', s),
+  discoverFlex: () => ipcRenderer.invoke('discover-flex'),
   listPorts: () => ipcRenderer.invoke('list-ports'),
   listRigs: () => ipcRenderer.invoke('list-rigs'),
   testHamlib: (config) => ipcRenderer.invoke('test-hamlib', config),
@@ -25,6 +66,8 @@ contextBridge.exposeInMainWorld('api', {
   onCatSmeter: (cb) => ipcRenderer.on('cat-smeter', (_e, val) => cb(val)),
   onCatSwr: (cb) => ipcRenderer.on('cat-swr', (_e, val) => cb(val)),
   onCatSwrRatio: (cb) => ipcRenderer.on('cat-swr-ratio', (_e, val) => cb(val)),
+  onCatAlc: (cb) => ipcRenderer.on('cat-alc', (_e, val) => cb(val)),
+  onCatPwrMeter: (cb) => ipcRenderer.on('cat-pwrmeter', (_e, watts) => cb(watts)),
   qrzLookup: (callsign) => ipcRenderer.invoke('qrz-lookup', callsign),
   qrzCheckSub: (force) => ipcRenderer.invoke('qrz-check-sub', force),
   qrzVerifyApiKey: (key) => ipcRenderer.invoke('qrz-verify-api-key', key),
@@ -45,6 +88,12 @@ contextBridge.exposeInMainWorld('api', {
   onAgPortStatus: (cb) => ipcRenderer.on('ag-port-status', (_e, s) => cb(s)),
   clearRbn: () => ipcRenderer.send('rbn-clear'),
   onSolarData: (cb) => ipcRenderer.on('solar-data', (_e, d) => cb(d)),
+  getSolar: () => ipcRenderer.invoke('get-solar'),
+  refreshSolar: () => ipcRenderer.send('refresh-solar'),
+  conditionsPopoutOpen: () => ipcRenderer.send('conditions-popout-open'),
+  conditionsPopoutTheme: (theme) => ipcRenderer.send('conditions-popout-theme', theme),
+  setTxEq: (eqConfig) => ipcRenderer.send('tx-eq-set', eqConfig),
+  onTxEqUpdate: (cb) => ipcRenderer.on('tx-eq-update', (_e, eqConfig) => cb(eqConfig)),
   onUpdateAvailable: (cb) => ipcRenderer.on('update-available', (_e, d) => cb(d)),
   onUpdaterActive: (cb) => ipcRenderer.on('updater-active', (_e, active) => cb(active)),
   onDownloadProgress: (cb) => ipcRenderer.on('update-download-progress', (_e, d) => cb(d)),
@@ -57,6 +106,7 @@ contextBridge.exposeInMainWorld('api', {
   onCatLog: (cb) => ipcRenderer.on('cat-log', (_e, msg) => cb(msg)),
   onWorkedQsos: (cb) => ipcRenderer.on('worked-qsos', (_e, data) => cb(data)),
   onWorkedParks: (cb) => ipcRenderer.on('worked-parks', (_e, data) => cb(data)),
+  onCreditedParks: (cb) => ipcRenderer.on('credited-parks', (_e, refs) => cb(refs)),
   choosePotaParksFile: () => ipcRenderer.invoke('choose-pota-parks-file'),
   onWsjtxStatus: (cb) => ipcRenderer.on('wsjtx-status', (_e, s) => cb(s)),
   onWsjtxState: (cb) => ipcRenderer.on('wsjtx-state', (_e, s) => cb(s)),
@@ -112,6 +162,9 @@ contextBridge.exposeInMainWorld('api', {
   onPopoutOpenLog: (cb) => ipcRenderer.on('popout-open-log', (_e, spot) => cb(spot)),
   // Pop-out QSO log
   qsoPopoutOpen: () => ipcRenderer.send('qso-popout-open'),
+  openLogPopout: (prefill) => ipcRenderer.send('log-popout-open', prefill),
+  logPopoutTheme: (theme) => ipcRenderer.send('log-popout-theme', theme),
+  pairPopoutTheme: (theme) => ipcRenderer.send('pair-popout-theme', theme),
   qsoPopoutClose: () => ipcRenderer.send('qso-popout-close'),
   sendQsoPopoutTheme: (theme) => ipcRenderer.send('qso-popout-theme', theme),
   onQsoPopoutStatus: (cb) => ipcRenderer.on('qso-popout-status', (_e, open) => cb(open)),
@@ -144,6 +197,18 @@ contextBridge.exposeInMainWorld('api', {
   onJtcatPopoutCallCq: (cb) => ipcRenderer.on('jtcat-popout-call-cq', () => cb()),
   onJtcatPopoutCancelQso: (cb) => ipcRenderer.on('jtcat-popout-cancel-qso', () => cb()),
   sendJtcatQsoState: (state) => ipcRenderer.send('jtcat-qso-state-update', state),
+  // SSTV pop-out
+  sstvPopoutOpen: () => ipcRenderer.send('sstv-popout-open'),
+  sstvPopoutTheme: (theme) => ipcRenderer.send('sstv-popout-theme', theme),
+  // Bandspread pop-out
+  bandspreadPopoutOpen: () => ipcRenderer.send('bandspread-popout-open'),
+  bandspreadPopoutClose: () => ipcRenderer.send('bandspread-popout-close'),
+  sendBandspreadPopoutTheme: (theme) => ipcRenderer.send('bandspread-popout-theme', theme),
+  onBandspreadPopoutStatus: (cb) => ipcRenderer.on('bandspread-popout-status', (_e, open) => cb(open)),
+  // Push the main window's filtered spot list + a band hint to the bandspread
+  // popout so it mirrors what Table View is showing.
+  bandspreadPopoutPush: (payload) => ipcRenderer.send('bandspread-popout-push', payload),
+  onBandspreadTunedSpot: (cb) => ipcRenderer.on('bandspread-tuned-spot', (_e, payload) => cb(payload)),
   // CW Keyer
   cwPaddleDit: (pressed) => ipcRenderer.send('cw-paddle-dit', pressed),
   cwPaddleDah: (pressed) => ipcRenderer.send('cw-paddle-dah', pressed),
@@ -160,6 +225,9 @@ contextBridge.exposeInMainWorld('api', {
   voiceMacroList: () => ipcRenderer.invoke('voice-macro-list'),
   voiceMacroLabelsSave: (labels) => ipcRenderer.invoke('voice-macro-labels-save', labels),
   onVoiceMacrosUpdated: (cb) => ipcRenderer.on('voice-macros-updated', () => cb()),
+  // Phone-tapped macro slot — main relays here so the renderer's playback
+  // chain (which owns the audio path) handles it the same as a local click.
+  onPlayVoiceMacro: (cb) => ipcRenderer.on('play-voice-macro', (_e, idx) => cb(idx)),
   cwCancel: () => ipcRenderer.send('cw-cancel'),
   onCwEcho: (cb) => ipcRenderer.on('cw-echo', (_e, data) => cb(data)),
   onWinkeyerBusy: (cb) => ipcRenderer.on('winkeyer-busy', (_e, busy) => cb(busy)),
@@ -170,6 +238,7 @@ contextBridge.exposeInMainWorld('api', {
   parksDbStatus: () => ipcRenderer.invoke('parks-db-status'),
   exportActivationAdif: (data) => ipcRenderer.invoke('export-activation-adif', data),
   exportActivationAdifPerPark: (data) => ipcRenderer.invoke('export-activation-adif-perpark', data),
+  uploadActivationToPota: (data) => ipcRenderer.invoke('upload-activation-to-pota', data),
   getPastActivations: () => ipcRenderer.invoke('get-past-activations'),
   deleteActivation: (parkRef, date) => ipcRenderer.invoke('delete-activation', parkRef, date),
   resolveCallsignLocations: (callsigns) => ipcRenderer.invoke('resolve-callsign-locations', callsigns),
@@ -182,10 +251,15 @@ contextBridge.exposeInMainWorld('api', {
   jtcatSetMode: (mode) => ipcRenderer.send('jtcat-set-mode', mode),
   jtcatSetTxFreq: (hz) => ipcRenderer.send('jtcat-set-tx-freq', hz),
   jtcatSetRxFreq: (hz) => ipcRenderer.send('jtcat-set-rx-freq', hz),
+  jtcatSetAudioLatencyMs: (payload) => ipcRenderer.send('jtcat-set-audio-latency-ms', payload),
+  onJtcatAudioLatency: (cb) => ipcRenderer.on('jtcat-audio-latency', (_e, data) => cb(data)),
+  jtcatSetHoldTxFreq: (enabled) => ipcRenderer.send('jtcat-set-hold-tx-freq', !!enabled),
   jtcatEnableTx: (enabled) => ipcRenderer.send('jtcat-enable-tx', enabled),
   jtcatHaltTx: () => ipcRenderer.send('jtcat-halt-tx'),
+  jtcatTuneToggle: () => ipcRenderer.send('jtcat-tune-toggle'),
   jtcatSetTxMsg: (text) => ipcRenderer.send('jtcat-set-tx-msg', text),
   jtcatSetTxSlot: (slot) => ipcRenderer.send('jtcat-set-tx-slot', slot),
+  jtcatSetTxGain: (level) => ipcRenderer.send('jtcat-set-tx-gain', level),
   jtcatTxComplete: () => ipcRenderer.send('jtcat-tx-complete'),
   jtcatAudio: (buf) => ipcRenderer.send('jtcat-audio', buf),
   jtcatLog: (msg) => ipcRenderer.send('jtcat-log', msg),
@@ -199,6 +273,9 @@ contextBridge.exposeInMainWorld('api', {
   onJtcatSetTxGain: (cb) => ipcRenderer.on('jtcat-set-tx-gain', (_e, level) => cb(level)),
   onJtcatSetRxGain: (cb) => ipcRenderer.on('jtcat-set-rx-gain', (_e, level) => cb(level)),
   onJtcatTxStatus: (cb) => ipcRenderer.on('jtcat-tx-status', (_e, data) => cb(data)),
+  onJtcatTuneState: (cb) => ipcRenderer.on('jtcat-tune-state', (_e, data) => cb(data)),
+  onJtcatTuneAudioStart: (cb) => ipcRenderer.on('jtcat-tune-audio-start', () => cb()),
+  onJtcatTuneAudioStop: (cb) => ipcRenderer.on('jtcat-tune-audio-stop', () => cb()),
   onJtcatStartForRemote: (cb) => ipcRenderer.on('jtcat-start-for-remote', () => cb()),
   onJtcatStopForRemote: (cb) => ipcRenderer.on('jtcat-stop-for-remote', () => cb()),
   // FreeDV Digital Voice
@@ -245,8 +322,14 @@ contextBridge.exposeInMainWorld('api', {
   tgxlGetStatus: () => ipcRenderer.invoke('tgxl-get-status'),
   onTgxlStatus: (cb) => ipcRenderer.on('tgxl-status', (_e, s) => cb(s)),
   onRestartJtcatAudio: (cb) => ipcRenderer.on('restart-jtcat-audio', () => cb()),
+  // VITA-49 dax_rx audio frames forwarded from main when the user is on
+  // "SmartSDR Direct" — the renderer builds a synthetic MediaStream from
+  // these to drive the JTCAT waterfall, since the Windows DAX device it
+  // would normally capture is bypassed in that mode. K3SBP 2026-05-14.
+  onJtcatVita49Audio: (cb) => ipcRenderer.on('jtcat-vita49-audio', (_e, frame) => cb(frame)),
   // Cloud Sync
   qrzDownloadLogbook: () => ipcRenderer.invoke('qrz-download-logbook'),
+  qrzDebugDump: () => ipcRenderer.invoke('qrz-debug-dump'),
   cloudGoogleSignIn: () => ipcRenderer.invoke('cloud-google-signin'),
   cloudLogin: (email, password) => ipcRenderer.invoke('cloud-login', email, password),
   cloudRegister: (email, password, callsign) => ipcRenderer.invoke('cloud-register', email, password, callsign),
@@ -263,5 +346,18 @@ contextBridge.exposeInMainWorld('api', {
   cloudGetSettings: () => ipcRenderer.invoke('cloud-get-settings'),
   cloudPutSettings: (data) => ipcRenderer.invoke('cloud-put-settings', data),
   onCloudSyncStatus: (cb) => ipcRenderer.on('cloud-sync-status', (_e, data) => cb(data)),
+  // Main -> JTCAT popout: push currently-visible spot calls for decode-row
+  // highlighting (Tyler K0OTC feature request, 2026-04-22).
+  jtcatSpotsHighlight: (data) => ipcRenderer.send('jtcat-spots-highlight', data),
+  // POTA.app Sync (parks-worked CSV auto-import)
+  // Per-spot history lookup (POTA/WWFF via POTA.app, DXC/RBN via local buffers)
+  potaSpotHistory: (data) => ipcRenderer.invoke('pota-spot-history', data),
+  potaSyncStatus: () => ipcRenderer.invoke('pota-sync-status'),
+  potaSyncConnect: () => ipcRenderer.invoke('pota-sync-connect'),
+  potaSyncDisconnect: () => ipcRenderer.invoke('pota-sync-disconnect'),
+  potaSyncNow: () => ipcRenderer.invoke('pota-sync-now'),
+  potaSyncSetEnabled: (v) => ipcRenderer.invoke('pota-sync-set-enabled', v),
+  potaSyncSetInterval: (v) => ipcRenderer.invoke('pota-sync-set-interval', v),
+  onPotaSyncStatus: (cb) => ipcRenderer.on('pota-sync-status', (_e, data) => cb(data)),
   onCloudUploadProgress: (cb) => ipcRenderer.on('cloud-upload-progress', (_e, data) => cb(data)),
 });

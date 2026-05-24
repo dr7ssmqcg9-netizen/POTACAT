@@ -3,10 +3,19 @@
 <head><title>ECHOCAT Audio Bridge</title></head>
 <body>
 <audio id="remote-playback" autoplay></audio>
+<!-- Shared TX EQ chain (Phase 1). Also loaded by vfo-popout.html so
+     both audio sources apply identical DSP. -->
+<script src="tx-eq-chain.js"></script>
 <script>
 // Hidden BrowserWindow — WebRTC audio bridge between radio USB audio and phone
 let pc = null;
-let localStream = null;
+let localStream = null;     // rig USB audio MediaStream (getUserMedia)
+let kiwiStream = null;      // synthesized MediaStream from KiwiSDR/WebSDR PCM
+let kiwiCtx = null;         // AudioContext for the Kiwi audio graph
+let kiwiDest = null;        // MediaStreamAudioDestinationNode → kiwiStream source
+let kiwiNextPlayTime = 0;   // back-to-back scheduling cursor
+let audioSender = null;     // RTCRtpSender for the audio track (used for replaceTrack)
+let kiwiActive = false;     // mobile path: true → peer plays Kiwi audio
 let freedvMuted = false; // persisted mute state for FreeDV
 const audioEl = document.getElementById('remote-playback');
 
@@ -47,22 +56,65 @@ window.api.onStartAudio(async (config) => {
       localStream.getAudioTracks().forEach(t => { t.enabled = false; });
     }
 
-    // Add radio RX audio track to send to phone
+    // Add radio RX audio track to send to phone. Remember the sender so we
+    // can replaceTrack() later when KiwiSDR/WebSDR audio takes over without
+    // having to renegotiate. (Gap 20a.)
+    audioSender = null;
     for (const track of localStream.getTracks()) {
-      pc.addTrack(track, localStream);
+      const sender = pc.addTrack(track, localStream);
+      if (track.kind === 'audio' && !audioSender) audioSender = sender;
+    }
+
+    // Start the audio-health monitor on the rig→phone stream so the
+    // desktop can push audio-health: { ok: false } when the source
+    // goes silent for ~5s. iOS auto-restarts on that signal.
+    try { startHealthMonitor(localStream); }
+    catch (e) { console.warn('[remote-audio] health monitor init failed:', e.message); }
+    // If Kiwi was already active when WebRTC started, swap immediately.
+    if (kiwiActive && audioSender) {
+      const kiwiTrack = ensureKiwiTrack();
+      if (kiwiTrack) {
+        audioSender.replaceTrack(kiwiTrack).catch((e) => {
+          window.api.sendAudioStatus({ error: 'Initial Kiwi track replace failed: ' + e.message });
+        });
+        // Health monitor follows the sender, not localStream.
+        try { startHealthMonitor(kiwiStream); } catch {}
+      }
     }
 
     // When phone's mic audio arrives, route to radio's USB audio input
     pc.ontrack = async (event) => {
       audioEl.srcObject = event.streams[0];
-      // Route to specific output device (radio's USB audio input)
-      if (config.outputDeviceId && typeof audioEl.setSinkId === 'function') {
-        try {
-          await audioEl.setSinkId(config.outputDeviceId);
-        } catch (e) {
-          window.api.sendAudioStatus({ error: 'Failed to set output device: ' + e.message });
+      // Direct DAX TX path: when the user is on the SmartSDR Direct audio
+      // source AND the dax_tx stream is subscribed in main, we bypass the
+      // Windows DAX TX device entirely — tap the WebRTC stream through an
+      // AudioWorklet and forward 24 kHz mono chunks via IPC to main, which
+      // wraps them in VITA-49 dax_tx packets straight to the radio. The
+      // <audio> element stays muted in this mode so the audio doesn't
+      // also reach a Windows DAX device (which would double-feed the
+      // slice and produce echo / distortion). K3SBP 2026-05-15.
+      if (config.daxTxDirect) {
+        audioEl.muted = true;
+        try { await startDaxTxTap(event.streams[0], config.txEq); }
+        catch (e) { window.api.sendAudioStatus({ error: 'DAX TX tap init failed: ' + e.message }); }
+      } else {
+        audioEl.muted = false;
+        // Route to specific output device (radio's USB audio input via DAX program)
+        if (config.outputDeviceId && typeof audioEl.setSinkId === 'function') {
+          try {
+            await audioEl.setSinkId(config.outputDeviceId);
+          } catch (e) {
+            window.api.sendAudioStatus({ error: 'Failed to set output device: ' + e.message });
+          }
         }
       }
+      // PC-side TX peak meter — tap the incoming stream with an AnalyserNode
+      // and push peaks to the VFO popout via main. The audio still plays
+      // through the <audio> element above; this AudioContext is a parallel
+      // analysis branch with a muted sink so the analyser pulls samples
+      // without producing a second audible output.
+      try { startTxMeter(event.streams[0]); }
+      catch (e) { console.warn('[remote-audio] TX meter init failed:', e.message); }
     };
 
     // ICE candidates — relay to phone via main process
@@ -130,6 +182,217 @@ window.api.onFreedvMute((muted) => {
   }
 });
 
+// --- DAX TX direct tap (bypasses Windows DAX TX device) ---
+// Forwards the WebRTC phone-mic audio to main as 24 kHz mono Float32 chunks,
+// which main wraps in VITA-49 dax_tx packets and ships to the radio. The
+// parent AudioContext is created at sampleRate: 24000 so the engine handles
+// the 48k→24k resample for us — process() sees one packet's worth (128
+// frames) per tick, which is exactly what main wants per IPC chunk.
+let _daxTxCtx = null;
+let _daxTxNode = null;
+let _daxTxSource = null;
+// --- TX EQ + Compressor ---
+// DSP chain lives in renderer/tx-eq-chain.js (shared with vfo-popout).
+// This file just owns the bridge-side wiring + live-update plumbing.
+const _txEqChain = TxEqChain.create();
+let _txEqState = { enabled: false, preset: 'ragchew' };
+
+async function startDaxTxTap(stream, eqConfig) {
+  stopDaxTxTap();
+  if (!stream || !window.api.daxTxChunk) {
+    window.api.sendAudioStatus({ error: 'DAX TX tap: missing api.daxTxChunk in preload' });
+    return;
+  }
+  _daxTxCtx = new AudioContext({ sampleRate: 24000 });
+  await _daxTxCtx.audioWorklet.addModule('dax-tx-worklet.js');
+  _daxTxSource = _daxTxCtx.createMediaStreamSource(stream);
+  _daxTxNode = new AudioWorkletNode(_daxTxCtx, 'dax-tx-processor');
+  _daxTxNode.port.onmessage = (ev) => {
+    if (ev.data) window.api.daxTxChunk(ev.data);
+  };
+  // Remember the requested EQ state so live updates have something to
+  // reconfigure on top of, even when the user later flips enabled off.
+  _txEqState = {
+    enabled: !!(eqConfig && eqConfig.enabled),
+    preset:  (eqConfig && eqConfig.preset) || 'ragchew',
+  };
+  TxEqChain.wire(_txEqChain, _daxTxCtx, _daxTxSource, _daxTxNode, _txEqState);
+
+  // Connect to destination so the worklet stays scheduled. The dest is
+  // muted (default 0 gain on a hidden window output) so this doesn't
+  // make sound; it just keeps the audio graph alive.
+  _daxTxNode.connect(_daxTxCtx.destination);
+  if (_daxTxCtx.state === 'suspended') { try { await _daxTxCtx.resume(); } catch {} }
+}
+function stopDaxTxTap() {
+  // Drop the EQ nodes by wiring through "disabled" once (which disconnects
+  // and nulls them out) so we don't leak references on stop.
+  if (_daxTxSource && _daxTxNode) {
+    try { TxEqChain.wire(_txEqChain, _daxTxCtx, _daxTxSource, _daxTxNode, { enabled: false }); } catch {}
+  }
+  if (_daxTxNode) { try { _daxTxNode.disconnect(); } catch {} _daxTxNode = null; }
+  if (_daxTxSource) { try { _daxTxSource.disconnect(); } catch {} _daxTxSource = null; }
+  if (_daxTxCtx) { _daxTxCtx.close().catch(() => {}); _daxTxCtx = null; }
+}
+
+// Live update — reconfigure the existing chain without rebuilding the
+// AudioContext / WebRTC peer. Fired from main when the user changes the
+// Settings dropdown or the VFO popout's EQ controls.
+window.api.onTxEqUpdate((eqConfig) => {
+  _txEqState = {
+    enabled: !!(eqConfig && eqConfig.enabled),
+    preset:  (eqConfig && eqConfig.preset) || 'ragchew',
+  };
+  if (_daxTxCtx && _daxTxSource && _daxTxNode) {
+    TxEqChain.wire(_txEqChain, _daxTxCtx, _daxTxSource, _daxTxNode, _txEqState);
+  }
+});
+
+// --- TX peak meter (PC-side) ---
+// Taps the WebRTC track with an AnalyserNode in a parallel AudioContext. The
+// analyser is connected to a 0-gain sink so it actually pulls samples without
+// double-playing the audio (which the <audio> element already does). Peaks
+// are pushed to main every 30ms and forwarded to the VFO popout's TX meter.
+let _txMeterCtx = null;
+let _txMeterTimer = null;
+let _txMeterAnalyser = null;
+function startTxMeter(stream) {
+  stopTxMeter();
+  if (!stream || !window.api.sendTxMeter) return;
+  _txMeterCtx = new AudioContext();
+  const source = _txMeterCtx.createMediaStreamSource(stream);
+  const analyser = _txMeterCtx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0;
+  const muted = _txMeterCtx.createGain();
+  muted.gain.value = 0;
+  source.connect(analyser);
+  analyser.connect(muted);
+  muted.connect(_txMeterCtx.destination);
+  _txMeterAnalyser = analyser;
+  const buf = new Float32Array(analyser.fftSize);
+  _txMeterTimer = setInterval(() => {
+    if (!_txMeterAnalyser) return;
+    _txMeterAnalyser.getFloatTimeDomainData(buf);
+    let peak = 0;
+    for (let i = 0; i < buf.length; i++) { const v = Math.abs(buf[i]); if (v > peak) peak = v; }
+    window.api.sendTxMeter(peak);
+  }, 30);
+}
+function stopTxMeter() {
+  if (_txMeterTimer) { clearInterval(_txMeterTimer); _txMeterTimer = null; }
+  _txMeterAnalyser = null;
+  if (_txMeterCtx) { _txMeterCtx.close().catch(() => {}); _txMeterCtx = null; }
+  // Final 0 so the VFO popout's bar drops to idle on disconnect.
+  if (window.api.sendTxMeter) window.api.sendTxMeter(0);
+}
+
+// --- Audio health monitor ---
+// Watches the rig audio coming OUT of the bridge to the phone. If the
+// peak energy stays at zero for 5 consecutive 1-second samples while
+// audio is expected to be flowing, signal "silent" to main; main
+// pushes audio-health to the iOS app so it can offer a Restart button
+// (or auto-restart with the circuit breaker as backstop). On the next
+// non-zero sample, signal "recovered".
+//
+// The TX meter already taps the same stream with 30 ms granularity for
+// the VFO popout's TX bar; this is a separate, lower-frequency tap so
+// the two don't fight.
+let _healthCtx = null;
+let _healthAnalyser = null;
+let _healthTimer = null;
+let _healthSilentCount = 0;
+let _healthState = 'unknown'; // 'ok' | 'silent' | 'unknown'
+let _txEndedAtMs = 0;          // last kiwiTxMuted true→false transition
+const HEALTH_SILENT_THRESHOLD = 90;  // 90 × 1s = 90 s of zero before flagging
+const HEALTH_PEAK_FLOOR = 0.0005;    // below this is "no audio"
+// 2026-05-15: a previous tighter threshold (5s, then 15s) kept triggering
+// auto-restart while users were legitimately listening on a quiet freq —
+// "is this frequency in use?" → wait → set up gear → call CQ is a 30s+
+// silent stretch every time. Bumped to 90s.
+//
+// On SmartSDR Direct (smartActive=true), the peak-zero detector is
+// *disabled entirely* — VITA-49 frames legitimately carry silence on a
+// quiet frequency, so peak-zero is meaningless there. The real failure
+// case for the SmartSDR Direct path (Flex stops sending UDP frames
+// post-TX) is caught directly by smartSdrAudio's frame-stall detector
+// in main, which already triggers a clean re-subscribe without killing
+// iOS WebRTC. See the `if (smartActive)` skip below.
+const HEALTH_POST_TX_GRACE_MS = 1500; // suppress detection after PTT release
+                                      // so the rig's audio path can settle
+                                      // (DAX RX hand-off, USB codec AGC) without
+                                      // tripping a false silent flag. K3SBP
+                                      // 2026-05-13 saw FT8 trip this mid-QSO.
+
+function startHealthMonitor(stream) {
+  stopHealthMonitor();
+  if (!stream || !window.api.sendAudioHealth) return;
+  _healthCtx = new AudioContext();
+  const source = _healthCtx.createMediaStreamSource(stream);
+  _healthAnalyser = _healthCtx.createAnalyser();
+  _healthAnalyser.fftSize = 1024;
+  _healthAnalyser.smoothingTimeConstant = 0;
+  const muted = _healthCtx.createGain();
+  muted.gain.value = 0;
+  source.connect(_healthAnalyser);
+  _healthAnalyser.connect(muted);
+  muted.connect(_healthCtx.destination);
+
+  const buf = new Float32Array(_healthAnalyser.fftSize);
+  _healthTimer = setInterval(() => {
+    if (!_healthAnalyser) return;
+    // Skip detection entirely while the rig is keying (any source —
+    // user PTT, FT8, CW macros, voice macros — main.js folds them all
+    // into the single 'remote-tx-state' broadcast we receive as
+    // kiwiTxMuted). Also skip during the post-TX grace window so the
+    // rig's audio path can settle without a false silent flag right
+    // after PTT release. Reset the silent counter while skipping so
+    // we don't immediately fire on the first post-grace tick if the
+    // counter was creeping up before the gate activated.
+    const inGrace = _txEndedAtMs && (Date.now() - _txEndedAtMs) < HEALTH_POST_TX_GRACE_MS;
+    if (kiwiTxMuted || inGrace) {
+      _healthSilentCount = 0;
+      return;
+    }
+    // On SmartSDR Direct, the sender carries smartStream (synthetic from
+    // VITA-49 frames). Silence on the wire just means a quiet frequency
+    // — peak-zero is meaningless. The genuine failure mode (Flex stops
+    // sending UDP frames after TX) is caught directly by smartSdrAudio's
+    // frame-stall detector in main.js, which re-subscribes without
+    // tearing down the iOS WebRTC session.
+    if (smartActive) {
+      _healthSilentCount = 0;
+      return;
+    }
+    _healthAnalyser.getFloatTimeDomainData(buf);
+    let peak = 0;
+    for (let i = 0; i < buf.length; i++) {
+      const v = Math.abs(buf[i]);
+      if (v > peak) peak = v;
+    }
+    if (peak < HEALTH_PEAK_FLOOR) {
+      _healthSilentCount++;
+      if (_healthSilentCount >= HEALTH_SILENT_THRESHOLD && _healthState !== 'silent') {
+        _healthState = 'silent';
+        window.api.sendAudioHealth({ silent: true, reason: 'peak-zero-while-rx' });
+      }
+    } else {
+      _healthSilentCount = 0;
+      if (_healthState !== 'ok') {
+        _healthState = 'ok';
+        window.api.sendAudioHealth({ silent: false });
+      }
+    }
+  }, 1000);
+}
+function stopHealthMonitor() {
+  if (_healthTimer) { clearInterval(_healthTimer); _healthTimer = null; }
+  _healthAnalyser = null;
+  if (_healthCtx) { _healthCtx.close().catch(() => {}); _healthCtx = null; }
+  _healthSilentCount = 0;
+  _healthState = 'unknown';
+}
+
 // Cleanup
 window.api.onStopAudio(() => {
   if (pc) { pc.close(); pc = null; }
@@ -137,8 +400,440 @@ window.api.onStopAudio(() => {
     localStream.getTracks().forEach(t => t.stop());
     localStream = null;
   }
+  tearDownKiwiGraph();
+  tearDownLocalMixGraph();
+  stopDaxTxTap();
+  audioSender = null;
   audioEl.srcObject = null;
+  stopTxMeter();
+  stopHealthMonitor();
   window.api.sendAudioStatus({ status: 'stopped' });
+});
+
+// --- KiwiSDR / WebSDR audio routing (Gap 20a) ---
+// When the user connects to a Kiwi/WebSDR receiver, the desktop forwards
+// PCM frames here. We feed them into a MediaStreamAudioDestinationNode and
+// swap the WebRTC sender's track from rig audio → Kiwi stream so the phone
+// hears SDR audio over the same WebRTC bridge it already uses for rig audio.
+// No native Web Audio API needed on the mobile side.
+// Persistent gain node between Kiwi BufferSources and the WebRTC
+// destination. Lets us mute the SDR audio during TX without tearing
+// down the audio graph (each PCM frame still creates a fresh
+// BufferSource and connects to this gain). VK3AWA: hearing your own
+// TX echoed through the remote SDR is unsettling.
+let kiwiGain = null;
+let kiwiTxMuted = false;
+
+function ensureKiwiTrack() {
+  if (kiwiStream && kiwiDest) {
+    const tracks = kiwiStream.getAudioTracks();
+    if (tracks.length) return tracks[0];
+  }
+  // Lazy-create on first frame so we don't open an AudioContext if nobody
+  // ever connects an SDR. Default rate AudioContext + per-frame buffer
+  // sample rate handles the variable Kiwi/WebSDR rates (8000–14238 Hz).
+  if (!kiwiCtx) {
+    kiwiCtx = new AudioContext();
+  }
+  if (!kiwiGain) {
+    kiwiGain = kiwiCtx.createGain();
+    kiwiGain.gain.value = kiwiTxMuted ? 0 : 1;
+  }
+  if (!kiwiDest) {
+    kiwiDest = kiwiCtx.createMediaStreamDestination();
+    kiwiGain.connect(kiwiDest);
+  }
+  kiwiStream = kiwiDest.stream;
+  return kiwiStream.getAudioTracks()[0] || null;
+}
+
+function tearDownKiwiGraph() {
+  kiwiNextPlayTime = 0;
+  if (kiwiGain) {
+    try { kiwiGain.disconnect(); } catch {}
+    kiwiGain = null;
+  }
+  if (kiwiDest) {
+    try { kiwiDest.disconnect(); } catch {}
+    kiwiDest = null;
+  }
+  if (kiwiCtx) {
+    kiwiCtx.close().catch(() => {});
+    kiwiCtx = null;
+  }
+  kiwiStream = null;
+}
+
+window.api.onKiwiActive((active) => {
+  kiwiActive = !!active;
+  if (!pc || !audioSender) return; // peer not ready — handled in onStartAudio
+  if (active) {
+    const kiwiTrack = ensureKiwiTrack();
+    if (kiwiTrack) {
+      audioSender.replaceTrack(kiwiTrack).catch((e) => {
+        window.api.sendAudioStatus({ error: 'Kiwi track replace failed: ' + e.message });
+      });
+      // Health monitor follows the sender — see the DAX-free swap above.
+      try { startHealthMonitor(kiwiStream); } catch {}
+    }
+  } else {
+    // Restore the rig audio track — the CW-sidetone mix stream if it was
+    // built this session (so sidetone keeps working), else raw localStream.
+    const rigTrack = rigSenderTrack();
+    if (rigTrack) {
+      audioSender.replaceTrack(rigTrack).catch((e) => {
+        window.api.sendAudioStatus({ error: 'Rig track restore failed: ' + e.message });
+      });
+      try { startHealthMonitor(mixActive && mixStream ? mixStream : localStream); } catch {}
+    }
+  }
+});
+
+window.api.onKiwiAudioFrame((frame) => {
+  if (!frame || !frame.pcm || !frame.pcm.length) return;
+  const track = ensureKiwiTrack();
+  if (!track || !kiwiCtx) return;
+  // Cold-start: AudioContext can sit suspended until a user gesture in some
+  // browsers. The remote-audio window is hidden — no gesture is coming —
+  // but Electron's renderer doesn't enforce that policy. resume() is cheap.
+  if (kiwiCtx.state === 'suspended') {
+    kiwiCtx.resume().catch(() => {});
+  }
+  const sr = frame.sampleRate || 12000;
+  const pcm = new Float32Array(frame.pcm);
+  const buf = kiwiCtx.createBuffer(1, pcm.length, sr);
+  buf.getChannelData(0).set(pcm);
+  const src = kiwiCtx.createBufferSource();
+  src.buffer = buf;
+  // Route through the gain node so a TX-mute affects every frame.
+  src.connect(kiwiGain || kiwiDest);
+  // Schedule packets back-to-back. Cap the cursor at 500 ms ahead of now —
+  // a network burst can otherwise leave us seconds behind real time.
+  const now = kiwiCtx.currentTime;
+  if (kiwiNextPlayTime < now || kiwiNextPlayTime > now + 0.5) {
+    kiwiNextPlayTime = now;
+  }
+  src.start(kiwiNextPlayTime);
+  kiwiNextPlayTime += pcm.length / sr;
+});
+
+// TX-mute for the WebRTC-bridged SDR audio path. Mirror of the
+// kiwiGainNode mute the desktop VFO popout has had since v1.5.14.
+// Without this, mobile listeners hear their own TX echoed through
+// the remote SDR for the duration of TX. Track the state even when
+// kiwiGain isn't yet created so the very first frame after a hot
+// PTT lands at the correct gain.
+window.api.onTxState((state) => {
+  const wasMuted = kiwiTxMuted;
+  kiwiTxMuted = !!state;
+  if (kiwiGain) kiwiGain.gain.value = kiwiTxMuted ? 0 : 1;
+  // SmartSDR-direct path needs the same TX-mute so the mobile listener
+  // doesn't hear their own TX echoed back through the Flex receiver.
+  if (smartGain) smartGain.gain.value = kiwiTxMuted ? 0 : 1;
+  // Stamp the TX→RX transition so the audio-health detector can apply
+  // its post-TX grace window. Without this, the detector would resume
+  // counting silent samples the instant PTT released and false-fire on
+  // the 200–500ms audio-settle period.
+  if (wasMuted && !kiwiTxMuted) _txEndedAtMs = Date.now();
+});
+
+// --- SmartSDR DAX-free audio path -------------------------------------
+// Receives uncompressed Float32 PCM frames from the Flex (decoded from
+// VITA-49 DAX RX packets in main → lib/smartsdr-audio.js), feeds them
+// into a synthetic MediaStream, and swaps the WebRTC sender's track
+// to that stream so the phone hears Flex audio with DAX out of the
+// path entirely.
+//
+// Mirrors the Kiwi/WebSDR direct-PCM pattern above: persistent gain
+// node so TX-mute can silence it during transmit, MediaStreamAudio-
+// DestinationNode produces the .stream we hand to replaceTrack().
+// No WebCodecs needed — DAX RX audio is uncompressed PCM, not Opus.
+let smartCtx = null;
+let smartDest = null;
+let smartStream = null;
+let smartGain = null;
+let smartActive = false;
+let smartNextPlayTime = 0;
+
+function ensureSmartTrack() {
+  if (smartStream && smartDest) {
+    const tracks = smartStream.getAudioTracks();
+    if (tracks.length) return tracks[0];
+  }
+  if (!smartCtx) smartCtx = new AudioContext();
+  if (!smartGain) {
+    smartGain = smartCtx.createGain();
+    smartGain.gain.value = kiwiTxMuted ? 0 : 1; // share TX-mute state
+  }
+  if (!smartDest) {
+    smartDest = smartCtx.createMediaStreamDestination();
+    smartGain.connect(smartDest);
+  }
+  smartStream = smartDest.stream;
+  return smartStream.getAudioTracks()[0] || null;
+}
+
+function tearDownSmartGraph() {
+  smartNextPlayTime = 0;
+  smartActive = false;
+  if (smartGain) {
+    try { smartGain.disconnect(); } catch {}
+    smartGain = null;
+  }
+  if (sidetoneGain && sidetoneCtx === smartCtx) {
+    try { sidetoneGain.disconnect(); } catch {}
+    sidetoneGain = null;
+    sidetoneCtx = null;
+  }
+  if (smartDest) {
+    try { smartDest.disconnect(); } catch {}
+    smartDest = null;
+  }
+  if (smartCtx) {
+    smartCtx.close().catch(() => {});
+    smartCtx = null;
+  }
+  smartStream = null;
+}
+
+window.api.onSmartSdrAudioFrame((frame) => {
+  if (!frame || !frame.pcm || !frame.pcm.length) return;
+  const track = ensureSmartTrack();
+  if (!track || !smartCtx) return;
+
+  // First frame swaps the WebRTC sender to the synthetic stream.
+  if (!smartActive && pc && audioSender) {
+    smartActive = true;
+    audioSender.replaceTrack(track).catch((e) => {
+      window.api.sendAudioStatus({ error: 'SmartSDR track replace failed: ' + e.message });
+      smartActive = false;
+    });
+    // Re-point the health monitor at the stream the sender now carries.
+    // It defaulted to localStream — but on the DAX-free path localStream
+    // is the getUserMedia capture of the Windows "DAX Audio RX 1" device,
+    // which is often silent (the radio routes audio to our direct VITA-49
+    // subscription, not necessarily to the DAX-program-fed Windows device).
+    // Watching localStream while the sender carries smartStream caused a
+    // false peak-zero-while-rx → restart loop. K3SBP 2026-05-14.
+    try { startHealthMonitor(smartStream); } catch {}
+  }
+
+  if (smartCtx.state === 'suspended') smartCtx.resume().catch(() => {});
+
+  const sr = frame.sampleRate || 24000;
+  const pcm = new Float32Array(frame.pcm);
+  const buf = smartCtx.createBuffer(1, pcm.length, sr);
+  buf.getChannelData(0).set(pcm);
+  const src = smartCtx.createBufferSource();
+  src.buffer = buf;
+  src.connect(smartGain || smartDest);
+  // Schedule packets back-to-back. Cap the cursor at 500 ms ahead of
+  // now so a network burst can't strand us seconds behind real time.
+  const now = smartCtx.currentTime;
+  if (smartNextPlayTime < now || smartNextPlayTime > now + 0.5) {
+    smartNextPlayTime = now;
+  }
+  src.start(smartNextPlayTime);
+  smartNextPlayTime += pcm.length / sr;
+});
+
+window.api.onSmartSdrAudioFallback(() => {
+  // Subscribe failed or watchdog tripped — drop the synthetic graph
+  // and put DAX (localStream) back on the WebRTC sender.
+  tearDownSmartGraph();
+  if (pc && audioSender && localStream) {
+    const rigTrack = rigSenderTrack();
+    if (rigTrack) {
+      audioSender.replaceTrack(rigTrack).catch(() => {});
+      // Sender is back on rig audio (mix stream if CW sidetone built one
+      // this session, else raw localStream) — follow it with the monitor.
+      try { startHealthMonitor(mixActive && mixStream ? mixStream : localStream); } catch {}
+    }
+  }
+});
+
+// --- CW sidetone synthesis -----------------------------------------------
+// Casey K3SBP 2026-05-13: when the desktop fires a CW macro, the iOS
+// listener's audio bridge goes silent for the duration of TX. Root cause
+// is that the rig's RX audio is muted during TX — the Flex slice RX (which
+// dax_rx subscribes to) is muted by firmware, and a non-Flex rig's USB
+// audio codec goes silent on its own during TX. POTACAT can't fix that on
+// the Flex with `transmit set mon=1` (MON audio routes to a different Flex
+// output stream than dax_rx), so instead we synthesize the morse locally
+// and mix it into whichever stream the WebRTC sender is carrying. This
+// gives the iOS user audible feedback with no dependence on rig-specific
+// sidetone routing — Flex, Yaesu, Icom, Kenwood all get it.
+//
+// Two mix targets, picked at play time by ensureSidetoneNode():
+//   1. Flex DAX-free path active → mix into smartDest (the synthetic
+//      VITA-49 stream). Connect directly to smartDest, i.e. AFTER the
+//      smartGain TX-mute, so the sidetone survives while leaking RX audio
+//      is silenced.
+//   2. Otherwise (non-Flex, or Flex on plain DAX) → build a Web Audio mix
+//      graph off the rig's getUserMedia stream (localStream) and swap the
+//      WebRTC sender onto it, so the sidetone has a destination that
+//      actually reaches the phone. Built lazily on the first CW send.
+const _MORSE_TABLE = {
+  'A':'.-','B':'-...','C':'-.-.','D':'-..','E':'.','F':'..-.','G':'--.','H':'....',
+  'I':'..','J':'.---','K':'-.-','L':'.-..','M':'--','N':'-.','O':'---','P':'.--.',
+  'Q':'--.-','R':'.-.','S':'...','T':'-','U':'..-','V':'...-','W':'.--','X':'-..-',
+  'Y':'-.--','Z':'--..','0':'-----','1':'.----','2':'..---','3':'...--','4':'....-',
+  '5':'.....','6':'-....','7':'--...','8':'---..','9':'----.','?':'..--..','=':'-...-',
+  '/':'-..-.','.':'.-.-.-',',':'--..--','+':'.-.-.','-':'-....-',
+};
+const SIDETONE_PITCH_DEFAULT_HZ = 600;  // Flex CW default; user override via settings.cwSidetonePitch
+const SIDETONE_GAIN = 0.25;             // moderate level — won't clip when mixed with any leaking RX
+const SIDETONE_RAMP_MS = 5;             // attack/release shaping to avoid key-clicks at the iOS speaker
+let sidetoneGain = null;
+let sidetoneCtx = null;   // the AudioContext sidetoneGain currently lives on
+
+// Local-mix path (non-Flex / Flex-on-plain-DAX): combine the rig's
+// getUserMedia audio with the CW sidetone in a Web Audio graph and swap
+// the WebRTC sender onto the mixed stream. Built lazily on the first CW
+// send so the normal audio path is untouched until CW is actually used;
+// the rig audio passes straight through (mixSource → mixDest, no gain
+// node) so it behaves exactly as the raw localStream path does today.
+let mixCtx = null;
+let mixDest = null;
+let mixStream = null;
+let mixSource = null;
+let mixActive = false;
+
+function ensureLocalMixTrack() {
+  if (mixStream && mixDest) {
+    const tracks = mixStream.getAudioTracks();
+    if (tracks.length) return tracks[0];
+  }
+  if (!localStream) return null;
+  if (!mixCtx) mixCtx = new AudioContext();
+  if (!mixDest) mixDest = mixCtx.createMediaStreamDestination();
+  if (!mixSource) {
+    try {
+      mixSource = mixCtx.createMediaStreamSource(localStream);
+      mixSource.connect(mixDest);
+    } catch (e) {
+      return null; // localStream has no usable audio track
+    }
+  }
+  mixStream = mixDest.stream;
+  return mixStream.getAudioTracks()[0] || null;
+}
+
+function tearDownLocalMixGraph() {
+  mixActive = false;
+  if (sidetoneGain && sidetoneCtx === mixCtx) {
+    try { sidetoneGain.disconnect(); } catch {}
+    sidetoneGain = null;
+    sidetoneCtx = null;
+  }
+  if (mixSource) { try { mixSource.disconnect(); } catch {} mixSource = null; }
+  if (mixDest) { try { mixDest.disconnect(); } catch {} mixDest = null; }
+  if (mixCtx) { mixCtx.close().catch(() => {}); mixCtx = null; }
+  mixStream = null;
+}
+
+// The track the WebRTC sender should carry as "rig audio" when restoring
+// from a Kiwi/SmartSDR detour — prefers the CW-sidetone mix stream if it's
+// been built this session so sidetone keeps working after the detour.
+// Falls back to the raw localStream track (identical to pre-mix behavior).
+function rigSenderTrack() {
+  if (mixActive && mixStream) {
+    const t = mixStream.getAudioTracks()[0];
+    if (t) return t;
+  }
+  return localStream && localStream.getAudioTracks()[0];
+}
+
+// Returns the gain node the sidetone oscillators connect into, or null if
+// there's no audio bridge to mix into. Prefers the Flex DAX-free synthetic
+// stream when that path is live; otherwise builds/uses the local mix graph
+// and swaps the WebRTC sender onto it (once — replaceTrack is seamless, no
+// renegotiation, and the sender stays on the mixed stream for the session).
+function ensureSidetoneNode() {
+  let ctx = null, dest = null;
+  if (smartCtx && smartDest && smartActive) {
+    ctx = smartCtx; dest = smartDest;
+  } else if (pc && audioSender && localStream) {
+    const mixTrack = ensureLocalMixTrack();
+    if (!mixTrack) return null;
+    if (!mixActive) {
+      mixActive = true;
+      audioSender.replaceTrack(mixTrack).catch((e) => {
+        window.api.sendAudioStatus({ error: 'CW sidetone mix track replace failed: ' + e.message });
+        mixActive = false;
+      });
+      // Health monitor follows the sender onto the mixed stream.
+      try { startHealthMonitor(mixStream); } catch {}
+    }
+    ctx = mixCtx; dest = mixDest;
+  } else {
+    return null;
+  }
+  if (!sidetoneGain || sidetoneCtx !== ctx) {
+    if (sidetoneGain) { try { sidetoneGain.disconnect(); } catch {} }
+    sidetoneGain = ctx.createGain();
+    sidetoneGain.gain.value = SIDETONE_GAIN;
+    sidetoneGain.connect(dest);
+    sidetoneCtx = ctx;
+  }
+  return sidetoneGain;
+}
+
+window.api.onCwSidetonePlay((payload) => {
+  if (!payload || !payload.text) return;
+  const sg = ensureSidetoneNode();
+  if (!sg || !sidetoneCtx) {
+    // Diagnostic — if sidetone is still silent, this line says why. No mix
+    // target means the iOS audio bridge isn't open (no pc / audioSender) or
+    // there's no rig audio stream to mix into yet. K3SBP 2026-05-14.
+    console.log('[CW sidetone] skipped — smartActive=' + smartActive +
+      ' mixActive=' + mixActive + ' pc=' + !!pc +
+      ' audioSender=' + !!audioSender + ' localStream=' + !!localStream);
+    return;
+  }
+  const ctx = sidetoneCtx;
+  if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+  console.log('[CW sidetone] playing: "' + payload.text + '" @ ' +
+    (payload.wpm || 20) + ' WPM ' + (payload.pitch || 600) + ' Hz via ' +
+    (ctx === smartCtx ? 'smartsdr-direct' : 'local-mix'));
+
+  const wpm = Math.max(5, Math.min(60, payload.wpm | 0)) || 20;
+  const pitchHz = Math.max(300, Math.min(1200, payload.pitch | 0)) || SIDETONE_PITCH_DEFAULT_HZ;
+  const ditSec = 1.2 / wpm;          // PARIS standard: 1 dit = 1200/WPM ms
+  const dahSec = 3 * ditSec;
+  const intraGap = 1 * ditSec;       // between dits/dahs of one character
+  const interCharGap = 2 * ditSec;   // total 3 (1 already added at end of last symbol)
+  const wordGap = 4 * ditSec;        // total 7 (3 already added at end of last char)
+  const ramp = SIDETONE_RAMP_MS / 1000;
+
+  let t = ctx.currentTime + 0.05; // 50ms lead-in
+  const text = String(payload.text).toUpperCase();
+  for (const ch of text) {
+    if (ch === ' ') { t += wordGap; continue; }
+    const morse = _MORSE_TABLE[ch];
+    if (!morse) continue;
+    for (let i = 0; i < morse.length; i++) {
+      const dur = (morse[i] === '.' ? ditSec : dahSec);
+      // Each element gets its own oscillator + envelope so the AudioContext
+      // can garbage-collect them once they've played. The envelope ramps
+      // shape the on/off transitions — a hard square edge produces audible
+      // key-clicks especially through the iOS speaker's small driver.
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.value = pitchHz;
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0, t);
+      env.gain.linearRampToValueAtTime(1, t + ramp);
+      env.gain.setValueAtTime(1, t + dur - ramp);
+      env.gain.linearRampToValueAtTime(0, t + dur);
+      osc.connect(env);
+      env.connect(sg);
+      osc.start(t);
+      osc.stop(t + dur + 0.005); // small slack so the ramp completes
+      t += dur + intraGap;
+    }
+    t += interCharGap;
+  }
 });
 </script>
 </body>

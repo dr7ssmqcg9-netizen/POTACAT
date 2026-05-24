@@ -872,7 +872,8 @@ html, body {
 #spot-list::-webkit-scrollbar-thumb { background: #444; border-radius: 2px; }
 
 .spot-card {
-  display: flex;
+  display: grid;
+  grid-template-columns: var(--spot-grid, 120px 80px 60px 84px 52px 40px 40px);
   align-items: center;
   gap: 8px;
   padding: 10px 10px;
@@ -882,23 +883,34 @@ html, body {
   border-left: 3px solid #555;
   cursor: pointer;
   transition: background 0.1s;
-  flex-wrap: nowrap;
   width: max-content;
   min-width: 100%;
 }
 .spot-card > span, .spot-card > button {
-  flex-shrink: 0;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  /* Override explicit widths on .spot-ref/.spot-name/.spot-region so every
+     cell fills its grid track instead of shrinking to a hard-coded px width. */
+  width: auto;
 }
+/* Empty placeholder for skip/log in net spots — keeps grid tracks aligned. */
+.spot-card .spot-btn-empty { display: block; }
 
 .spot-card:active {
   background: #1e2d50;
 }
 
 .spot-card.tuned {
-  background: rgba(79, 195, 247, 0.12);
-  outline: 2px solid #4fc3f7;
-  outline-offset: -2px;
+  background: rgba(79, 195, 247, 0.2);
+  /* Bold double-ring frame: white seam (2px) inside a black outline (3px).
+     Works against any source-color left border and any theme, including the
+     net/SOTA/DXC/RBN colors which already tint the card left edge. */
+  outline: none;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 5px #000;
+  position: relative;
+  z-index: 1;
 }
 
 .spot-card.source-pota { border-left-color: var(--pota); }
@@ -1341,6 +1353,21 @@ html, body {
 
 .cw-text-send:active { opacity: 0.8; }
 
+/* Cancel/Stop button — distinct color from Send so the operator can't
+   easily confuse the two when a macro is mid-flight. AA6C 2026-05-05. */
+.cw-text-stop {
+  padding: 6px 12px;
+  border-radius: 6px;
+  background: #c62828;
+  color: white;
+  border: none;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.cw-text-stop:active { opacity: 0.8; }
+[data-theme="light"] .cw-text-stop { background: #d32f2f; }
+
 /* CW Macro editor in settings */
 .so-cw-macros { padding: 0 0 4px 0; }
 
@@ -1518,8 +1545,8 @@ html, body {
 }
 .spot-skip-btn {
   flex-shrink: 0;
-  padding: 3px 8px;
-  font-size: 10px;
+  padding: 4px 10px;
+  font-size: 11px;
   font-weight: 600;
   background: transparent;
   border: 1px solid #555;
@@ -1529,6 +1556,20 @@ html, body {
 }
 .spot-skip-btn:active { background: var(--bg-header); }
 .spot-card.scan-skipped { opacity: 0.4; }
+
+/* Hide button — identical footprint to Skip so the S/H/L trio aligns. */
+.spot-hide-btn {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  font-size: 11px;
+  font-weight: 600;
+  background: transparent;
+  border: 1px solid #555;
+  border-radius: 4px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+.spot-hide-btn:active { background: var(--bg-header); border-color: var(--accent); color: var(--accent); }
 
 /* --- Log Sheet --- */
 #log-sheet-backdrop {
@@ -2227,6 +2268,18 @@ html, body {
 
 /* --- Log Reference / Additional Parks / Respot --- */
 .log-ref-name { font-size: 12px; color: var(--pota); margin-top: 4px; }
+/* Multi-OTA chip strip — visible above the comment field on a multi-type
+   spot (POTA + SOTA on same activator). Read-only display; the refs ride
+   along on the log-qso payload to land in all of POTA_REF / SOTA_REF /
+   WWFF_REF / LLOTA_REF in the ADIF. */
+.log-multi-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.log-multi-chip { padding: 4px 8px; font-size: 11px; font-weight: 600;
+  border-radius: 6px; border: 1px solid var(--chip-color, #444);
+  color: var(--chip-color, var(--text-dim)); background: var(--bg-header); }
+.log-multi-chip[data-type="pota"]  { --chip-color: var(--pota); }
+.log-multi-chip[data-type="sota"]  { --chip-color: var(--sota); }
+.log-multi-chip[data-type="wwff"]  { --chip-color: #26a69a; }
+.log-multi-chip[data-type="llota"] { --chip-color: #42a5f5; }
 .log-respot-toggle { display: flex; align-items: center; gap: 6px; font-size: 13px;
   color: var(--pota); margin: 8px 0 4px; cursor: pointer; }
 #log-respot-comment { width: 100%; padding: 8px 10px; font-size: 14px;
@@ -2995,7 +3048,9 @@ html, body {
   .spot-ref { font-size: 14px; }
   .spot-age { font-size: 12px; }
   .spot-dist { font-size: 12px; }
-  .spot-log-btn { padding: 6px 14px; font-size: 13px; }
+  .spot-log-btn,
+  .spot-skip-btn,
+  .spot-hide-btn { padding: 6px 14px; font-size: 13px; }
   .spot-empty { font-size: 16px; }
   .new-badge { font-size: 10px; padding: 2px 6px; }
 
@@ -3242,7 +3297,9 @@ html, body {
   .dp-cancel, .dp-clear, .dp-go { padding: 8px 0; font-size: 13px; }
   .dp-freq-row { padding: 4px 0 8px; margin-bottom: 8px; }
   #spot-list { padding: 2px 8px; padding-left: calc(8px + env(safe-area-inset-left, 0px)); padding-right: calc(8px + env(safe-area-inset-right, 0px)); }
-  .spot-log-btn { padding: 2px 8px; font-size: 10px; }
+  .spot-log-btn,
+  .spot-skip-btn,
+  .spot-hide-btn { padding: 2px 8px; font-size: 10px; }
   #settings-overlay { padding-top: 4px; }
   .so-section-label { margin: 8px 0 4px; font-size: 10px; }
   .so-row { padding: 6px 0; }
@@ -3317,6 +3374,13 @@ html, body {
 .dir-card:active { opacity: 0.7; }
 .dir-card.dir-live { border-left-color: #4ecca3; background: rgba(78, 204, 163, 0.08); }
 .dir-card.dir-soon { border-left-color: #ffd740; }
+.dir-card.tuned {
+  /* Same bold double-ring frame as .spot-card.tuned so the currently tuned
+     net/broadcast stands out from the merely on-air ones. */
+  box-shadow: 0 0 0 2px #fff, 0 0 0 5px #000;
+  position: relative;
+  z-index: 1;
+}
 
 .dir-card-row { display: flex; justify-content: space-between; align-items: baseline; }
 .dir-card-name { font-size: 14px; font-weight: 600; color: var(--text); }
@@ -3370,3 +3434,677 @@ html, body {
   border-color: var(--accent);
   color: var(--accent);
 }
+
+/* ===== Full VFO View (opt-in operator interface) ===== */
+.vfo-fullview-toggle {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  padding: 3px 8px;
+  cursor: pointer;
+  border-radius: 4px;
+  margin-right: 4px;
+  line-height: 1;
+}
+.vfo-fullview-toggle:hover { background: rgba(255,255,255,0.06); }
+.vfo-fullview-toggle.active { background: var(--pota); color: #000; }
+
+.vfo-fullview {
+  position: fixed;
+  top: 0; left: 0; right: 0; bottom: 0;
+  background: var(--bg);
+  /* Must beat #filter-toolbar (z-index: 200) and #spot-list elements */
+  z-index: 250;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+  /* Bottom padding clears the fixed PTT bar (~80px + safe-area). */
+  padding: 10px 12px calc(90px + env(safe-area-inset-bottom, 0px));
+  box-sizing: border-box;
+  gap: 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.vfo-fullview.hidden { display: none; }
+
+.vf-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.vf-back-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 22px;
+  width: 38px; height: 38px;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.vf-back-btn:hover { background: var(--bg-hover); }
+
+.vf-lock-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 18px;
+  width: 38px;
+  height: 38px;
+  border-radius: 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+  line-height: 1;
+  padding: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.vf-lock-btn:hover { background: var(--bg-hover); color: var(--text); }
+.vf-lock-btn.locked {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  animation: vf-lock-pulse 1.5s ease-in-out infinite;
+}
+@keyframes vf-lock-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.7; }
+}
+.vf-freq-block {
+  flex: 1;
+  text-align: center;
+  display: flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 6px;
+}
+.vf-freq {
+  font-size: 36px;
+  font-family: 'Courier New', monospace;
+  font-weight: 700;
+  color: var(--pota);
+  letter-spacing: 1px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.vf-unit {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.vf-pills {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.vf-pill {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 14px;
+  border-radius: 999px;
+  cursor: pointer;
+  min-width: 70px;
+}
+.vf-pill:hover { background: var(--bg-hover); }
+.vf-mode-pill { color: var(--accent-blue, #4fc3f7); }
+
+.vf-dial-wrap {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  flex-shrink: 0;
+}
+.vf-dial-wrap canvas {
+  max-width: 100%;
+  height: auto;
+  touch-action: none;
+}
+
+.vf-bands {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 6px;
+}
+.vf-band {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  padding: 8px 4px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.vf-band:hover { background: var(--bg-hover); }
+.vf-band.active { background: var(--pota); color: #000; border-color: var(--pota); }
+
+.vf-op-info {
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-dim);
+  padding: 6px;
+  background: var(--bg-card);
+  border-radius: 6px;
+  min-height: 18px;
+}
+
+/* Rich op-info card — two-column: text on the left, Log button on the right.
+   Horizontal layout keeps short-screen phones from pushing the Log button
+   under the fixed PTT bar at the bottom. */
+.vf-op-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 14px;
+}
+.vf-op-card.vf-op-empty {
+  padding: 14px;
+  color: var(--text-dim);
+  font-size: 13px;
+  text-align: center;
+}
+.vf-op-empty-text { display: block; }
+.vf-op-card:not(.vf-op-empty) .vf-op-empty-text { display: none; }
+.vf-op-card.vf-op-empty .vf-op-rich { display: none !important; }
+.vf-op-rich {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.vf-op-text {
+  flex: 1;
+  min-width: 0;
+}
+.vf-op-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.vf-op-call {
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: var(--pota);
+  font-family: 'Courier New', monospace;
+  line-height: 1.1;
+  /* Clamp to a single ellipsised line — long HF Net names would otherwise
+     wrap to 4-5 lines in the narrow iPad sidebar and push the op-card tall
+     enough that the sticky PTT row floats over it awkwardly. */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  /* 0-grow so short callsigns don't get stretched with blank trailing space,
+     1-shrink so long net names clamp to sidebar width and trigger ellipsis. */
+  flex: 0 1 auto;
+}
+.vf-op-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+.vf-op-meta {
+  font-size: 12px;
+  color: var(--text-dim);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: 14px;
+}
+.vf-op-loc { font-weight: 600; }
+.vf-op-ref {
+  background: rgba(78, 204, 163, 0.15);
+  color: var(--pota);
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 11px;
+}
+.vf-op-ref:empty { display: none; }
+.vf-op-bearing {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--accent-blue, #4fc3f7);
+}
+.vf-op-bearing:empty { display: none; }
+/* DUPE chip on the VFO op-card — POTA dupe in current activation. Bright
+   red so the activator catches it before keying. */
+.vf-op-dupe {
+  display: inline-flex;
+  align-items: center;
+  background: var(--accent-red, #e94560);
+  color: #fff;
+  font-weight: 800;
+  font-size: 11px;
+  letter-spacing: 0.6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: help;
+  user-select: none;
+}
+.vf-op-dupe:empty { display: none; }
+.vf-log-btn {
+  flex-shrink: 0;
+  background: var(--pota);
+  color: #000;
+  border: none;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 12px 16px;
+  border-radius: 8px;
+  cursor: pointer;
+  letter-spacing: 0.5px;
+  -webkit-tap-highlight-color: transparent;
+  white-space: nowrap;
+}
+.vf-log-btn:hover { filter: brightness(1.1); }
+.vf-log-btn:active { transform: scale(0.97); }
+
+/* PTT bar — fixed to viewport bottom so it stays reachable regardless of
+   how much the user has scrolled in the VFO view. Hidden completely when
+   the radio is not in a voice mode (CW etc — there's no use for software PTT). */
+.vf-ptt-row {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(to top, var(--bg) 65%, transparent);
+  z-index: 251;
+  pointer-events: none;
+}
+.vf-ptt-row > * { pointer-events: auto; }
+.vfo-fullview .vf-ptt-row.hidden { display: none; }
+.vf-ptt-btn {
+  width: 100%;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  font-size: 22px;
+  font-weight: 700;
+  padding: 16px 0;
+  border-radius: 10px;
+  cursor: pointer;
+  letter-spacing: 2px;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: none;
+}
+.vf-ptt-btn.active {
+  background: #ff1744;
+  box-shadow: 0 0 16px rgba(255, 23, 68, 0.6);
+}
+
+/* ===== VFO panel widgets =====
+   Modular blocks rendered inside the docked / fullscreen VFO. Each widget
+   has its own toggle in Settings → VFO Panel Widgets and starts hidden so
+   the panel stays compact for users who don't want them. */
+.vf-widgets { display: flex; flex-direction: column; gap: 6px; }
+.vf-widget {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+.vf-widget.hidden { display: none; }
+.vf-meter-pills {
+  display: flex;
+  gap: 6px;
+  justify-content: space-around;
+}
+.vf-meter-pill {
+  font-family: 'Courier New', monospace;
+  font-size: 13px;
+  font-weight: 700;
+  padding: 4px 10px;
+  background: var(--bg);
+  border-radius: 999px;
+  min-width: 56px;
+  text-align: center;
+  color: var(--text);
+}
+.vf-rig-row, .vf-rig-slider-row, .vf-cw-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 3px 0;
+}
+.vf-rig-row { justify-content: center; }
+.vf-rig-btn {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 6px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.vf-rig-btn:hover { background: var(--bg-hover); }
+.vf-rig-btn.active {
+  background: var(--pota);
+  color: #000;
+  border-color: var(--pota);
+}
+.vf-rig-slider-row label {
+  min-width: 28px;
+  font-size: 11px;
+  color: var(--text-dim);
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+}
+.vf-rig-slider-row input[type="range"] { flex: 1; }
+.vf-rig-slider-row span {
+  min-width: 36px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.vf-bw-label {
+  font-family: 'Courier New', monospace;
+  font-size: 13px;
+  min-width: 100px;
+  text-align: center;
+  color: var(--text);
+}
+.vf-cw-wpm {
+  font-family: 'Courier New', monospace;
+  font-size: 13px;
+  min-width: 70px;
+  text-align: center;
+  color: var(--text);
+}
+.vf-cw-row input[type="text"] {
+  flex: 1;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 5px 8px;
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: 'Courier New', monospace;
+  text-transform: uppercase;
+}
+.vf-macro-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.vf-profile-add { display: flex; gap: 4px; margin-bottom: 4px; }
+.vf-profile-add input[type="text"] {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--bg);
+  color: var(--text-primary);
+  border: 1px solid var(--border-primary);
+  border-radius: 4px;
+  font-size: 13px;
+}
+.vf-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.vf-profile-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  background: var(--bg);
+  border: 1px solid var(--border-primary);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+}
+.vf-profile-item:active { background: var(--bg-hover); }
+.vf-profile-item-name { flex: 1; font-weight: bold; color: var(--text-primary); }
+.vf-profile-item-detail { color: var(--text-dim); font-family: monospace; font-size: 11px; }
+.vf-profile-item-del,
+.vf-profile-item-edit {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 14px;
+  cursor: pointer;
+  padding: 0 4px;
+  line-height: 1;
+}
+.vf-profile-item-del:hover { color: #e94560; }
+.vf-profile-item-edit:hover { color: var(--accent-blue, #4fc3f7); }
+.vf-profile-item-name-edit {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-input, var(--bg));
+  color: var(--text-primary);
+  border: 1px solid var(--accent-blue, #4fc3f7);
+  border-radius: 3px;
+  padding: 2px 6px;
+  font-size: 12px;
+  font-family: inherit;
+  font-weight: bold;
+}
+.vf-profile-item.editing { background: var(--bg-hover); }
+.vf-profile-empty {
+  text-align: center;
+  color: var(--text-dim);
+  padding: 16px 8px;
+  font-size: 12px;
+}
+.vf-macro-btn {
+  flex: 1 1 30%;
+  min-width: 60px;
+  padding: 8px 4px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 4px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+.vf-macro-btn:active { background: var(--bg-hover); }
+.vf-macro-btn.empty { opacity: 0.4; }
+
+/* ===== iPad / large-tablet split view =====
+   At >=1000px (iPad landscape & iPad Pro portrait) the VFO fullview is
+   permanently docked on one side, spot list fills the rest. PTT lives only
+   in the VFO panel — the bottom-bar PTT is hidden in this mode. */
+@media (min-width: 1000px) {
+  #main-ui[data-split="right"],
+  #main-ui[data-split="left"] {
+    position: relative;
+  }
+  #main-ui[data-split="right"] { padding-right: 380px; }
+  #main-ui[data-split="left"]  { padding-left: 380px; }
+
+  .vfo-fullview.vfo-docked {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: auto;
+    right: auto;
+    width: 380px;
+    padding: 12px 14px calc(12px + env(safe-area-inset-bottom, 0px));
+    background: var(--bg);
+    z-index: 100;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 10px;
+  }
+  .vfo-fullview.vfo-docked.hidden { display: flex; }
+  #main-ui[data-split="right"] .vfo-fullview.vfo-docked {
+    right: 0;
+    border-left: 1px solid #333;
+  }
+  #main-ui[data-split="left"] .vfo-fullview.vfo-docked {
+    left: 0;
+    border-right: 1px solid #333;
+  }
+
+  /* Back button is pointless when the panel is always visible. */
+  .vfo-fullview.vfo-docked .vf-back-btn { display: none; }
+
+  /* Freq + dial shrink to fit narrower column. */
+  .vfo-fullview.vfo-docked .vf-freq { font-size: 30px; }
+  .vfo-fullview.vfo-docked .vf-dial-wrap canvas {
+    max-width: 260px;
+    max-height: 260px;
+  }
+
+  /* PTT sticks to bottom of the sidebar, not the viewport. */
+  .vfo-fullview.vfo-docked .vf-ptt-row {
+    position: sticky;
+    bottom: 0;
+    left: auto;
+    right: auto;
+    margin: auto -14px 0;
+    padding: 8px 14px calc(8px + env(safe-area-inset-bottom, 0px));
+  }
+
+  /* Status-bar VFO toggle is redundant when the panel is always visible. */
+  #main-ui[data-split="right"] #vfo-fullview-btn,
+  #main-ui[data-split="left"]  #vfo-fullview-btn { display: none; }
+
+  /* Bottom-bar PTT hidden — PTT lives in the VFO panel only. */
+  #main-ui[data-split="right"] #bottom-bar #ptt-btn,
+  #main-ui[data-split="left"]  #bottom-bar #ptt-btn { display: none; }
+
+  /* Status bar is redundant in docked mode — frequency/mode are in the VFO,
+     and latency + gear are relocated into the VFO panel by JS. Hiding the
+     whole row lets the tab bar move up and gives the spot table more height. */
+  #main-ui[data-split="right"] #status-bar,
+  #main-ui[data-split="left"]  #status-bar { display: none; }
+
+  /* Gear button relocated into the VFO header (to the right of the freq). */
+  .vfo-fullview.vfo-docked .vf-header #rig-ctrl-toggle {
+    flex-shrink: 0;
+    font-size: 22px;
+    padding: 4px 8px;
+  }
+
+  /* Latency pill relocated into the dial wrap — top-right corner of the dial
+     area, in the unused space between the canvas and the panel edge. */
+  .vfo-fullview.vfo-docked .vf-dial-wrap {
+    position: relative;
+  }
+  .vfo-fullview.vfo-docked .vf-dial-wrap #latency {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    font-size: 11px;
+    color: var(--text-dim);
+    background: rgba(0, 0, 0, 0.4);
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-variant-numeric: tabular-nums;
+    pointer-events: none;
+  }
+}
+
+/* ============================================================
+   Popout windows (?view=<tab>) — subset-of-page presentations
+   that share state via BroadcastChannel with the main tab.
+   ============================================================ */
+
+/* Toolbar "open in new window" button — lives in #filter-toolbar-scroll, right
+   of the Spots dropdown. switchTab() toggles .hidden on non-Map tabs. */
+.map-popout-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 26px;
+  padding: 0;
+  margin-left: 2px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: bold;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.map-popout-btn:hover { background: var(--bg-header); }
+
+/* Popout mode — only the requested view and its chrome are visible */
+body.popout-mode #connect-screen,
+body.popout-mode #tab-bar,
+body.popout-mode #filter-toolbar,
+body.popout-mode #status-bar,
+body.popout-mode #bottom-bar,
+body.popout-mode #ssb-panel,
+body.popout-mode #cw-panel,
+body.popout-mode #pskr-panel,
+body.popout-mode #activator-toolbar,
+body.popout-mode .main-only { display: none !important; }
+
+body.popout-mode #main-ui { display: flex !important; flex-direction: column; height: 100vh; }
+
+/* Hide every view-div by default; the per-view CSS below re-shows just one. */
+body.popout-mode #spot-list,
+body.popout-mode #log-tab-view,
+body.popout-mode #log-view,
+body.popout-mode #logbook-view,
+body.popout-mode #ft8-view,
+body.popout-mode #dir-view,
+body.popout-mode #sstv-view { display: none !important; }
+
+/* Map popout */
+body.popout-mode-map #spot-map {
+  display: block !important;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  position: relative;
+}
+
+/* Popout status strip — only visible in popout windows */
+.popout-only { display: none; }
+body.popout-mode .popout-only { display: flex; }
+
+#popout-banner {
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  background: var(--bg-header);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+#popout-banner.disconnected { background: var(--accent); color: #fff; }
+#popout-banner #popout-freq { font-family: 'Consolas', 'Courier New', monospace; font-weight: 600; font-size: 14px; }
+#popout-banner .popout-mode-badge { color: var(--text-dim); font-size: 11px; }
+#popout-banner .popout-conn-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--pota);
+  margin-left: auto;
+}
+#popout-banner.disconnected .popout-conn-dot { background: #fff; }
+#popout-banner .popout-msg { color: var(--text); font-size: 11px; }
+#popout-banner.disconnected .popout-msg { color: #fff; }
+
