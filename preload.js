@@ -259,6 +259,7 @@ contextBridge.exposeInMainWorld('api', {
   jtcatTuneToggle: () => ipcRenderer.send('jtcat-tune-toggle'),
   jtcatSetTxMsg: (text) => ipcRenderer.send('jtcat-set-tx-msg', text),
   jtcatSetTxSlot: (slot) => ipcRenderer.send('jtcat-set-tx-slot', slot),
+  jtcatSetTxGain: (level) => ipcRenderer.send('jtcat-set-tx-gain', level),
   jtcatTxComplete: () => ipcRenderer.send('jtcat-tx-complete'),
   jtcatAudio: (buf) => ipcRenderer.send('jtcat-audio', buf),
   jtcatLog: (msg) => ipcRenderer.send('jtcat-log', msg),
